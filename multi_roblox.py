@@ -1,4 +1,4 @@
-"""Multi Roblox Launcher — mở nhiều cửa sổ Roblox Player cùng lúc.
+"""Multi Roblox Launcher - mở nhiều cửa sổ Roblox Player cùng lúc.
 
 Tách ra từ RobloxVNCookieTool (phần "Multiple" + "Số tab" + "Play").
 Chỉ dùng thư viện chuẩn (tkinter + ctypes), không cần pip install.
@@ -682,7 +682,7 @@ class App:
                 if auto:
                     stopped = " (đã dừng)" if self.run_stop.is_set() else ""
                     self._set_status(
-                        f"Auto check xong{stopped}: {ok}/{n} OK — "
+                        f"Auto check xong{stopped}: {ok}/{n} OK - "
                         f"{n_check} dính check v2 (đã bypass), {n_nocheck} không dính check"
                         + (f", {len(errors)} lỗi" if errors else "") + ".")
                 else:
@@ -751,9 +751,9 @@ class App:
                     if stop.is_set():
                         return False, "Dừng", "stop"
                     if not passed:
-                        return False, "✗ Dính check v2 — chưa qua", "fail"
+                        return False, "✗ Dính check v2 - chưa qua", "fail"
                     # Bảng check biến mất = đã qua -> tắt luôn, không chờ vào hẳn game.
-                    return True, "✓ Dính check v2 — đã bypass", "pass"
+                    return True, "✓ Dính check v2 - đã bypass", "pass"
                 if state == "error":
                     return False, f"✗ Lỗi vào game: {text}", "fail"
 
@@ -763,7 +763,7 @@ class App:
                     ingame += 1
                     if ingame >= INGAME_FRAMES:
                         if passed:
-                            return True, "✓ Dính check v2 — đã bypass", "pass"
+                            return True, "✓ Dính check v2 - đã bypass", "pass"
                         return True, "✓ Không dính check v2", "nocheck"
                 else:
                     ingame = 0

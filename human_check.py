@@ -1,5 +1,5 @@
 """Nhận diện và tự vượt bảng xác minh người thật ("Press and hold" / "Nhấn và giữ")
-trong cửa sổ Roblox — lấy từ D:\\Project\\Roblox\\ocr_click.py (wait_human_check + các
+trong cửa sổ Roblox - lấy từ D:\\Project\\Roblox\\ocr_click.py (wait_human_check + các
 hàm phụ), sửa lại để:
   * làm việc trên 1 cửa sổ cụ thể (nhiều cửa sổ Roblox mở cùng lúc khi Multi),
   * so khớp chữ bỏ dấu tiếng Việt (OCR đọc "Nhấn và giữ" hay "Nhan va giu" đều nhận),
@@ -242,7 +242,7 @@ def read_lines(img, lang: str = "en"):
 
 
 def read_lines_zoom(img, lang: str = "en"):
-    """Đọc lại phần giữa ảnh (bỏ 1/6 mỗi bên) — OCR hay sót chữ nhỏ trong ảnh lớn."""
+    """Đọc lại phần giữa ảnh (bỏ 1/6 mỗi bên) - OCR hay sót chữ nhỏ trong ảnh lớn."""
     left, right = img.width // 6, img.width * 5 // 6
     lines = read_lines(img.crop((left, 0, right, img.height)), lang)
     return [(t, (x + left, y, w, h)) for t, (x, y, w, h) in lines]
