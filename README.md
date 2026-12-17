@@ -25,8 +25,14 @@ Hoặc nhấp đúp vào `run.bat` để chạy mà không hiện cửa sổ con
   3. Nếu hiện bảng check human có nút **"Press and hold"** hoặc **"Nhấn và giữ"**, app tự đưa
      cửa sổ lên trước và nhấn giữ chuột thật 10 giây, thử tối đa 8 lần. Phần này lấy từ hàm
      `wait_human_check` trong `D:\Project\Roblox\ocr_click.py`, được viết lại trong `human_check.py`.
-  4. Kết quả hiện ở cột Trạng thái: `Vào game, không có check ✓`, `Đã qua check ✓` hoặc
-     `Check chưa qua ✗ (nhấn giữ thủ công)`.
+  4. Khi đã vào game, app chờ 3 giây (`IN_GAME_WAIT`), tắt game rồi làm tiếp với tài khoản sau.
+     Các tài khoản được chạy lần lượt, nên không cần bật Multi.
+     App coi là đã vào game khi chụp 3 lần liền mà không thấy bảng check, màn hình đang tải,
+     màn hình chính của app hay hộp lỗi.
+  5. Kết quả hiện ở cột Trạng thái, ví dụ `Đã qua check, vào game ✓`, `Vào game, không có check ✓`,
+     `Check chưa qua ✗` hoặc `Lỗi vào game: Disconnected ✗`. Nếu một tài khoản bị lỗi hoặc quá 90 giây
+     chưa vào được game, app vẫn tắt game rồi chuyển sang tài khoản tiếp theo.
+  - Đang chạy thì nút Mở đổi thành **⏹ Dừng**. Bấm vào đó để dừng.
   - Tính năng này cần cài thêm: `pip install -r requirements.txt` (pillow, winocr).
     Các tính năng khác vẫn chạy được khi chưa cài.
   - Vì nhấn giữ bằng chuột thật, nếu nhiều cửa sổ cùng bị check thì app xử lý lần lượt từng cửa sổ.

@@ -39,6 +39,16 @@ except Exception as _ex:  # noqa: BLE001
 APP_TITLE = "Multi Roblox Launcher"
 # Auto check v2: canh cửa sổ game bấy nhiêu giây sau khi nó hiện ra để bắt bảng check human.
 AUTO_WATCH = 90
+# Vào game rồi chờ bấy nhiêu giây thì tắt game, sang acc tiếp theo.
+IN_GAME_WAIT = 3
+# Coi là đã vào game khi bấy nhiêu lần chụp liền (mỗi ~1-2s) không còn check / màn tải.
+INGAME_FRAMES = 3
+# Cửa sổ mới hiện ra chưa tính là vào game trong bấy nhiêu giây đầu (màn hình khởi động).
+MIN_LOAD_SECONDS = 6
+# Cửa sổ game mở được bấy nhiêu giây mà chưa từng thấy check human (và không kẹt ở màn hình
+# chính / lỗi) -> coi như vào game không có check, tắt và sang acc tiếp theo.
+# (Nhiều game có màn loading riêng nên OCR có thể không bao giờ ra trạng thái 'game'.)
+NO_CHECK_SECONDS = 30
 
 
 # ---------------------------------------------------------------------------
@@ -344,7 +354,8 @@ class App:
         self.root = root
         self.settings = load_settings()
         self.busy = False
-        self.stop_event = threading.Event()  # dừng các luồng Auto check khi đóng app
+        self.auto_running = False
+        self.run_stop = threading.Event()  # nút "⏹ Dừng" / đóng app -> dừng Auto check
 
         root.title(APP_TITLE)
         root.minsize(620, 360)
@@ -384,44 +395,67 @@ class App:
             "Ctrl/Shift + click để chọn nhiều. Không chọn = mở không đăng nhập.")).pack(
             anchor="w", pady=(4, 0))
 
-        # ===== Bên phải: tùy chọn mở =====
-        frm = ttk.Frame(main, padding=(14, 0, 0, 0))
-        frm.pack(side="left", fill="y")
+        # ===== Bên phải: 2 tab, mỗi tab 1 nút bắt đầu riêng =====
+        right = ttk.Frame(main, padding=(12, 0, 0, 0))
+        right.pack(side="left", fill="y")
+        self.tabs = ttk.Notebook(right)
+        self.tabs.pack(fill="both", expand=True)
 
-        self.auto_var = tk.BooleanVar(value=self.settings.get("AutoCheck", "0") == "1")
-        ttk.Checkbutton(frm, text="Auto check v2", variable=self.auto_var,
-                        command=self._toggle_auto).grid(row=0, column=0, columnspan=2,
-                                                        sticky="w", pady=(0, 6))
-
-        ttk.Label(frm, text="Place ID:").grid(row=1, column=0, sticky="w")
+        # Biến dùng chung cho cả 2 tab (2 ô nhập cùng trỏ vào 1 biến).
         self.place_var = tk.StringVar(value=self.settings.get("PlaceId", ""))
-        ttk.Entry(frm, textvariable=self.place_var, width=14).grid(row=1, column=1, sticky="w")
-        ttk.Label(frm, text="trống = mở app", foreground="gray").grid(
-            row=2, column=1, sticky="w")
-
-        ttk.Separator(frm).grid(row=3, column=0, columnspan=2, sticky="we", pady=8)
-
-        # --- Multi ---
-        self.multi_var = tk.BooleanVar(value=self.settings.get("Multiple", "1") == "1")
-        ttk.Checkbutton(frm, text="Multi Roblox", variable=self.multi_var,
-                        command=self._toggle_multi).grid(row=4, column=0, columnspan=2, sticky="w")
-
-        ttk.Label(frm, text="Số cửa sổ:").grid(row=5, column=0, sticky="w", pady=(8, 0))
-        self.count_var = tk.IntVar(value=self._int_setting("Count", 2))
-        self.count_spin = ttk.Spinbox(frm, from_=1, to=50, width=6, textvariable=self.count_var)
-        self.count_spin.grid(row=5, column=1, sticky="w", pady=(8, 0))
-        self.count_hint = ttk.Label(frm, foreground="gray")
-        self.count_hint.grid(row=6, column=0, columnspan=2, sticky="w")
-
-        ttk.Label(frm, text="Delay (giây):").grid(row=7, column=0, sticky="w", pady=(6, 0))
         self.delay_var = tk.IntVar(value=self._int_setting("Delay", 3))
-        ttk.Spinbox(frm, from_=0, to=60, width=6, textvariable=self.delay_var).grid(
-            row=7, column=1, sticky="w", pady=(6, 0))
 
-        self.play_btn = ttk.Button(frm, text="▶ Mở Roblox", command=self._play)
-        self.play_btn.grid(row=8, column=0, columnspan=2, sticky="we", pady=(14, 0), ipady=4)
-        ttk.Button(frm, text="Đóng hết Roblox", command=self._kill_all).grid(
-            row=9, column=0, columnspan=2, sticky="we", pady=(6, 0))
+        # --- Tab 1: Auto check v2 (lần lượt từng acc) ---
+        t_auto = ttk.Frame(self.tabs, padding=10)
+        self.tabs.add(t_auto, text="Auto check v2")
+        ttk.Label(t_auto, text="Place ID:").grid(row=0, column=0, sticky="w")
+        ttk.Entry(t_auto, textvariable=self.place_var, width=14).grid(row=0, column=1, sticky="w")
+        ttk.Label(t_auto, text="Delay (giây):").grid(row=1, column=0, sticky="w", pady=(6, 0))
+        ttk.Spinbox(t_auto, from_=0, to=60, width=6, textvariable=self.delay_var).grid(
+            row=1, column=1, sticky="w", pady=(6, 0))
+        self.auto_hint = ttk.Label(t_auto, foreground="gray", wraplength=190, justify="left")
+        self.auto_hint.grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        ttk.Label(t_auto, foreground="gray", wraplength=190, justify="left", text=(
+            "Lần lượt từng acc: mở → qua check (hoặc vào game) → tắt → acc kế tiếp."
+            if hc is not None else
+            f"Cần cài: pip install pillow winocr\n({HC_ERROR})")).grid(
+            row=3, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        self.auto_btn = ttk.Button(t_auto, text="▶ Bắt đầu Auto check",
+                                   command=lambda: self._play(auto=True))
+        self.auto_btn.grid(row=4, column=0, columnspan=2, sticky="we", pady=(14, 0), ipady=4)
+
+        # --- Tab 2: Mở nhiều cửa sổ ---
+        t_multi = ttk.Frame(self.tabs, padding=10)
+        self.tabs.add(t_multi, text="Mở nhiều cửa sổ")
+        self.multi_var = tk.BooleanVar(value=self.settings.get("Multiple", "1") == "1")
+        ttk.Checkbutton(t_multi, text="Multi Roblox", variable=self.multi_var,
+                        command=self._toggle_multi).grid(row=0, column=0, columnspan=2, sticky="w")
+        ttk.Label(t_multi, text="Place ID:").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        ttk.Entry(t_multi, textvariable=self.place_var, width=14).grid(
+            row=1, column=1, sticky="w", pady=(8, 0))
+        ttk.Label(t_multi, text="trống = mở app", foreground="gray").grid(
+            row=2, column=1, sticky="w")
+        ttk.Label(t_multi, text="Số cửa sổ:").grid(row=3, column=0, sticky="w", pady=(6, 0))
+        self.count_var = tk.IntVar(value=self._int_setting("Count", 2))
+        self.count_spin = ttk.Spinbox(t_multi, from_=1, to=50, width=6, textvariable=self.count_var)
+        self.count_spin.grid(row=3, column=1, sticky="w", pady=(6, 0))
+        self.count_hint = ttk.Label(t_multi, foreground="gray")
+        self.count_hint.grid(row=4, column=0, columnspan=2, sticky="w")
+        ttk.Label(t_multi, text="Delay (giây):").grid(row=5, column=0, sticky="w", pady=(6, 0))
+        ttk.Spinbox(t_multi, from_=0, to=60, width=6, textvariable=self.delay_var).grid(
+            row=5, column=1, sticky="w", pady=(6, 0))
+        self.play_btn = ttk.Button(t_multi, text="▶ Mở Roblox",
+                                   command=lambda: self._play(auto=False))
+        self.play_btn.grid(row=6, column=0, columnspan=2, sticky="we", pady=(14, 0), ipady=4)
+
+        try:
+            self.tabs.select(int(self.settings.get("Tab", "0")))
+        except (ValueError, tk.TclError):
+            pass
+        self.tabs.bind("<<NotebookTabChanged>>", lambda _e: self._save())
+
+        ttk.Button(right, text="Đóng hết Roblox", command=self._kill_all).pack(
+            fill="x", pady=(8, 0))
 
         # status bar phải pack trước khi main chiếm hết chỗ -> đặt bằng before=
         self.status_var = tk.StringVar(value="Sẵn sàng.")
@@ -443,7 +477,11 @@ class App:
 
     def _save(self) -> None:
         self.settings["Multiple"] = "1" if self.multi_var.get() else "0"
-        self.settings["AutoCheck"] = "1" if self.auto_var.get() else "0"
+        self.settings.pop("AutoCheck", None)  # bản cũ dùng checkbox, giờ là tab
+        try:
+            self.settings["Tab"] = str(self.tabs.index(self.tabs.select()))
+        except tk.TclError:
+            pass
         self.settings["Selected"] = ",".join(self._selected_names())
         self.settings["PlaceId"] = self.place_var.get().strip()
         try:
@@ -477,12 +515,16 @@ class App:
             self._save()
 
     # ---- actions ----------------------------------------------------------
-    def _play(self) -> None:
+    def _play(self, auto: bool) -> None:
+        """auto=True: nút của tab Auto check v2; False: nút của tab Mở nhiều cửa sổ."""
         if self.busy:
+            if self.auto_running and auto:  # nút Auto đang là "⏹ Dừng"
+                self.run_stop.set()
+                self.status_var.set("Đang dừng sau bước hiện tại...")
             return
         multi = self.multi_var.get()
         try:
-            n = int(self.count_var.get()) if multi else 1
+            n = int(self.count_var.get()) if multi and not auto else 1
             delay = max(0, int(self.delay_var.get()))
         except (tk.TclError, ValueError):
             messagebox.showwarning(APP_TITLE, "Số cửa sổ / delay phải là số.")
@@ -498,7 +540,6 @@ class App:
 
         # Danh sách cửa sổ cần mở: (tên tài khoản | None, cookie | None)
         selected = self._selected_names()
-        auto = self.auto_var.get()
         if auto:
             if hc is None:
                 messagebox.showerror(APP_TITLE, "Auto check v2 cần cài thêm thư viện:\n\n"
@@ -511,7 +552,7 @@ class App:
             jobs = [(name, self.cookies[name]) for name in selected]  # mỗi acc 1 cửa sổ
         else:
             jobs = [(None, None)] * n  # không chọn acc -> N cửa sổ không đăng nhập
-        if not multi and len(jobs) > 1:
+        if not multi and len(jobs) > 1 and not auto:  # auto: mở/tắt lần lượt, không cần multi
             if not messagebox.askyesno(
                     APP_TITLE, f"Đang chọn {len(jobs)} tài khoản nhưng Multi Roblox đang TẮT, "
                                f"chỉ mở được 1 cửa sổ ({jobs[0][0]}).\n\nTiếp tục?"):
@@ -536,13 +577,22 @@ class App:
                 n = 1
 
         self.busy = True
-        self.play_btn.state(["disabled"])
+        self.auto_running = auto
+        self.run_stop = threading.Event()
+        if auto:
+            self.auto_btn.config(text="⏹ Dừng")  # bấm lại để dừng giữa chừng
+            self.play_btn.state(["disabled"])
+        else:
+            self.play_btn.state(["disabled"])
+            self.auto_btn.state(["disabled"])
 
         def work() -> None:
             ok = 0
+            errors: list[str] = []
             try:
-                errors: list[str] = []
                 for i, (name, cookie) in enumerate(jobs, start=1):
+                    if self.run_stop.is_set():
+                        break
                     tag = f"[{i}/{n}{' ' + name if name else ''}] "
                     try:
                         uri = None
@@ -553,85 +603,129 @@ class App:
                         self._set_status(tag + "Đang mở Roblox...")
                         before = set(hc.roblox_windows()) if auto else set()
                         proc = open_window(exe, multi, uri)
-                        ok += 1
-                        if name:
-                            self._set_row_status(name, "Đã mở " + time.strftime("%H:%M:%S"))
                         if auto and name:
-                            threading.Thread(target=self._auto_check,
-                                             args=(name, before, proc.pid), daemon=True).start()
+                            # Tuần tự: vào game -> qua check (hoặc vào game không có check)
+                            # -> tắt -> acc tiếp theo.
+                            success, result = self._auto_run_account(name, before, proc.pid)
+                            self._set_row_status(name, f"{result} {time.strftime('%H:%M:%S')}")
+                            if success:
+                                ok += 1
+                            elif result != "Dừng":
+                                errors.append(f"{name}: {result}")
+                        else:
+                            ok += 1
+                            if name:
+                                self._set_row_status(name, "Đã mở " + time.strftime("%H:%M:%S"))
                     except Exception as ex:  # noqa: BLE001
                         errors.append(f"{name or i}: {ex}")
                         self._set_status(tag + f"lỗi: {ex}")
                         if name:
                             self._set_row_status(name, f"Lỗi: {ex}")
                         continue  # lỗi thì không cần chờ delay
-                    if i < n and delay:
-                        time.sleep(delay)
-                self._set_status(f"Đã mở {ok}/{n} cửa sổ Roblox."
-                                 + (" Giữ app này mở để multi hoạt động." if multi else ""))
+                    if i < n and auto:
+                        nxt = jobs[i][0]
+                        self._set_status(f"→ Sang acc tiếp theo: {nxt}"
+                                         + (f" (sau {delay}s)" if delay else ""))
+                        self._set_row_status(nxt, "Chờ tới lượt...")
+                    if i < n and delay and self.run_stop.wait(delay):
+                        break
+                if auto:
+                    stopped = " (đã dừng)" if self.run_stop.is_set() else ""
+                    self._set_status(f"Auto check xong{stopped}: {ok}/{n} acc vào game OK.")
+                else:
+                    self._set_status(f"Đã mở {ok}/{n} cửa sổ Roblox."
+                                     + (" Giữ app này mở để multi hoạt động." if multi else ""))
                 if errors:
                     msg = "\n".join(errors[:15])
                     self.root.after(0, lambda: messagebox.showwarning(
-                        APP_TITLE, f"Có {len(errors)} cửa sổ lỗi:\n\n{msg}"))
+                        APP_TITLE, f"Có {len(errors)} acc/cửa sổ lỗi:\n\n{msg}"))
             finally:
                 self.busy = False
-                self.root.after(0, lambda: self.play_btn.state(["!disabled"]))
+                self.auto_running = False
+
+                def reset_btn() -> None:
+                    self.auto_btn.config(text="▶ Bắt đầu Auto check")
+                    self.auto_btn.state(["!disabled"])
+                    self.play_btn.state(["!disabled"])
+                self.root.after(0, reset_btn)
 
         threading.Thread(target=work, daemon=True).start()
 
     # ---- Auto check v2 ----------------------------------------------------
-    def _toggle_auto(self) -> None:
-        if self.auto_var.get() and hc is None:
-            self.auto_var.set(False)
-            messagebox.showerror(APP_TITLE, "Auto check v2 cần cài thêm thư viện:\n\n"
-                                 f"pip install pillow winocr\n\n({HC_ERROR})")
-            return
-        self.status_var.set("Auto check v2: " + ("BẬT — chọn acc + nhập Place ID rồi Mở Roblox."
-                                                 if self.auto_var.get() else "TẮT."))
-        self._save()
-
-    def _auto_check(self, name: str, before: set[int], pid: int) -> None:
-        """Chờ cửa sổ game của `name` hiện ra rồi canh AUTO_WATCH giây: có bảng check
-        human ('Press and hold' / 'Nhấn và giữ') thì tự nhấn giữ để qua."""
+    def _auto_run_account(self, name: str, before: set[int], pid: int) -> tuple[bool, str]:
+        """Auto check v2 cho 1 tài khoản (chạy tuần tự, chặn tới khi xong):
+          1. chờ cửa sổ game của `name` hiện ra,
+          2. gặp bảng check human -> tự nhấn giữ, bảng biến mất = qua -> xong ngay,
+          3. không gặp check: thấy đã vào game (INGAME_FRAMES lần chụp liền, chờ thêm
+             IN_GAME_WAIT giây) hoặc quá NO_CHECK_SECONDS giây -> xong,
+          4. tắt cửa sổ game đó.
+        Trả về (thành công?, kết quả để hiện ở cột Trạng thái)."""
         def log(msg: str) -> None:
             self._set_row_status(name, msg)
             self._set_status(f"[{name}] {msg}")
 
-        stop = self.stop_event
+        stop = self.run_stop
         log("Chờ cửa sổ game...")
         hwnd = hc.wait_new_window(before, pid, stop=stop)
         if not hwnd:
-            if not stop.is_set():
-                log("Không thấy cửa sổ game")
-            return
-        log("Đang vào game, canh check human...")
-        deadline = time.time() + AUTO_WATCH
-        passed: bool | None = None  # None = không gặp check
-        while time.time() < deadline and not stop.is_set():
-            if not hc.user32.IsWindow(hwnd):
-                log("Cửa sổ đã đóng")
-                return
-            try:
-                found = hc.detect(hwnd)
-            except Exception as ex:  # noqa: BLE001
-                log(f"Lỗi OCR: {ex}")
-                return
-            if found:
-                log("Có check human → tự nhấn giữ")
-                passed = hc.wait_human_check(hwnd, log, stop=stop)
-                if not passed:
-                    break
-                deadline = time.time() + 20  # canh thêm chút phòng bảng hiện lại
-                continue
-            time.sleep(2)
-        if stop.is_set():
-            return
-        if passed is False:
-            log("Check chưa qua ✗ (nhấn giữ thủ công)")
-        elif passed:
-            log("Đã qua check ✓ " + time.strftime("%H:%M:%S"))
-        else:
-            log("Vào game, không có check ✓")
+            return False, "Dừng" if stop.is_set() else "Không thấy cửa sổ game ✗"
+
+        try:
+            log("Đang vào game...")
+            opened = time.time()
+            deadline = opened + AUTO_WATCH
+            passed: bool | None = None  # None = không gặp check
+            ingame = 0
+            last = ""
+            while time.time() < deadline:
+                if stop.is_set():
+                    return False, "Dừng"
+                if not hc.user32.IsWindow(hwnd):
+                    return False, "Cửa sổ game tự đóng ✗"
+                try:
+                    state, text = hc.screen_state(hwnd)
+                except Exception as ex:  # noqa: BLE001
+                    state, text = "loading", f"lỗi chụp: {ex}"
+
+                if state == "check":
+                    ingame = 0
+                    log("Có check human → tự nhấn giữ")
+                    passed = hc.wait_human_check(hwnd, log, stop=stop)
+                    if stop.is_set():
+                        return False, "Dừng"
+                    if not passed:
+                        return False, "Check chưa qua ✗"
+                    # Bảng check biến mất = đã qua -> tắt luôn, không chờ vào hẳn game.
+                    return True, "Đã qua check ✓"
+                if state == "error":
+                    return False, f"Lỗi vào game: {text} ✗"
+
+                # Lâu rồi mà không gặp check (và không kẹt ở màn hình chính) -> sang acc tiếp.
+                if (passed is None and state != "home"
+                        and time.time() - opened >= NO_CHECK_SECONDS):
+                    return True, "Vào game, không có check ✓"
+
+                # Vào game = không còn check / tải / màn hình chính, liên tục vài lần chụp.
+                if state == "game" and time.time() - opened >= MIN_LOAD_SECONDS:
+                    ingame += 1
+                    if ingame >= INGAME_FRAMES:
+                        log(f"Đã vào game, chờ {IN_GAME_WAIT:g}s rồi tắt...")
+                        if stop.wait(IN_GAME_WAIT):
+                            return False, "Dừng"
+                        return True, ("Đã qua check, vào game ✓" if passed
+                                      else "Vào game, không có check ✓")
+                else:
+                    ingame = 0
+                    if state != last:
+                        log({"loading": "Đang tải game...", "home": "Đang ở màn hình chính...",
+                             "game": "Đang vào game..."}.get(state, state))
+                last = state
+                time.sleep(1.0)
+            return False, "Hết giờ, chưa vào được game ✗"
+        finally:
+            # Xong (hoặc lỗi / hết giờ) đều tắt game để sang acc tiếp theo.
+            if hc.user32.IsWindow(hwnd):
+                hc.close_window_process(hwnd)
 
     # ---- cookie accounts --------------------------------------------------
     def _selected_names(self) -> list[str]:
@@ -667,6 +761,8 @@ class App:
     def _update_count_state(self) -> None:
         """Chọn tài khoản -> mỗi acc 1 cửa sổ, ô Số cửa sổ không dùng."""
         k = len(self.tree.selection())
+        self.auto_hint.config(text=f"→ {k} acc đã chọn" if k else
+                              "→ chưa chọn acc nào (chọn ở danh sách bên trái)")
         if k:
             self.count_spin.state(["disabled"])
             self.count_hint.config(text=f"→ {k} acc đã chọn (1 cửa sổ/acc)")
@@ -788,7 +884,7 @@ class App:
                     "Đóng app sẽ tắt Multi Roblox (các cửa sổ đang mở vẫn chạy, "
                     "nhưng mở thêm sẽ bị chặn). Vẫn đóng?"):
                 return
-        self.stop_event.set()
+        self.run_stop.set()
         disable_multi_instance()
         self.root.destroy()
 

@@ -392,6 +392,55 @@ def detect(hwnd) -> bool:
     return _has_human_check(lines) or _find_hold_pos(lines, img) is not None
 
 
+# Chữ trên màn hình đang tải / vào server (chưa vào game hẳn).
+LOADING_TEXTS = ["loading", "joining server", "joining", "connecting", "teleporting",
+                 "please wait", "starting roblox", "checking for updates", "configuring",
+                 "đang tải", "đang kết nối", "vui lòng chờ"]
+# Màn hình chính của app Roblox (mở game không được thì đứng ở đây, không phải trong game).
+APP_HOME_TEXTS = ["Charts", "Marketplace", "For you", "Recommended For You"]
+# Hộp lỗi khi vào game.
+ERROR_TEXTS = ["Disconnected", "Error Code", "Join Error", "Teleport Failed",
+               "error when communicating", "Something went wrong", "kicked",
+               "Server is full", "Game is full"]
+
+
+def screen_state(hwnd) -> Tuple[str, str]:
+    """Chụp + đọc 1 lần, trả về (trạng thái, chữ khớp):
+    'check'   - đang hiện bảng check human,
+    'error'   - hộp lỗi (Disconnected, Error Code...),
+    'loading' - đang tải / vào server, hoặc ảnh trống,
+    'home'    - màn hình chính của app (chưa vào game),
+    'game'    - không thuộc các loại trên = đã ở trong game."""
+    img = capture_window(hwnd)
+    if is_blank(img):
+        return "loading", "(trống)"
+    lines = read_lines(img)
+    if _find_hold_pos(lines) is not None or _has_human_check(lines):
+        return "check", ""
+    for state, texts in (("error", ERROR_TEXTS), ("loading", LOADING_TEXTS),
+                         ("home", APP_HOME_TEXTS)):
+        for t in texts:
+            if find_text(lines, t):
+                return state, t
+    return "game", ""
+
+
+def close_window_process(hwnd, timeout: float = 10.0) -> bool:
+    """Tắt hẳn process Roblox sở hữu cửa sổ `hwnd`, chờ cửa sổ biến mất."""
+    import subprocess
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if pid.value:
+        subprocess.run(["taskkill", "/F", "/PID", str(pid.value)],
+                       capture_output=True, creationflags=0x08000000)
+    deadline = time.time() + timeout
+    while time.time() < deadline and user32.IsWindow(hwnd):
+        time.sleep(0.3)
+    with _claim_lock:
+        _claimed.discard(hwnd)
+    return not user32.IsWindow(hwnd)
+
+
 def _move_and_focus_hold(hwnd, pos) -> Tuple[int, int]:
     bring_to_front(hwnd)
     time.sleep(0.2)
@@ -406,22 +455,35 @@ def _move_and_focus_hold(hwnd, pos) -> Tuple[int, int]:
     return pt.x, pt.y
 
 
-def _hold_mouse(hwnd, pos, hold_seconds: float, poll_interval: float = 1.0) -> None:
-    """Nhấn giữ chuột tại `pos` trong `hold_seconds`; nút biến mất thì thả sớm."""
+HOLD_GONE_FRAMES = 2  # bảng check mất bấy nhiêu lần chụp liền mới thả chuột sớm
+
+
+def _hold_mouse(hwnd, pos, hold_seconds: float, poll_interval: float = 1.0) -> bool:
+    """Nhấn giữ chuột tại `pos` trong `hold_seconds`. Chỉ thả sớm khi cả nút lẫn bảng
+    check đã mất HOLD_GONE_FRAMES lần chụp liền (lúc đang giữ nút đổi màu / có thanh chạy,
+    OCR hay đọc sót 1 lần -> không được thả vì thế, thả là hỏng lượt giữ).
+    True = thả vì bảng check đã biến mất trong lúc giữ (tức là đã qua)."""
     _move_and_focus_hold(hwnd, pos)
     _send_mouse(MOUSEEVENTF_LEFTDOWN)
     start = time.monotonic()
+    gone = 0
     try:
         while time.monotonic() - start < hold_seconds:
-            time.sleep(min(poll_interval, hold_seconds - (time.monotonic() - start)))
+            time.sleep(max(0.0, min(poll_interval, hold_seconds - (time.monotonic() - start))))
             try:
                 img = capture_window(hwnd)
-                if _find_hold_pos(read_lines(img), img) is None:
-                    break
+                lines = read_lines(img)
+                if _find_hold_pos(lines) is None and not _has_human_check(lines):
+                    gone += 1
+                    if gone >= HOLD_GONE_FRAMES:
+                        break
+                else:
+                    gone = 0
             except Exception:  # noqa: BLE001
                 pass
     finally:
         _send_mouse(MOUSEEVENTF_LEFTUP)
+    return gone >= HOLD_GONE_FRAMES
 
 
 def _beep() -> None:
@@ -430,6 +492,19 @@ def _beep() -> None:
         winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
     except Exception:  # noqa: BLE001
         pass
+
+
+def _check_gone(hwnd, delay: float = 0.7) -> bool:
+    """Chụp lại 1 lần sau `delay` giây để chắc bảng check không hiện lại."""
+    time.sleep(delay)
+    try:
+        img = capture_window(hwnd)
+    except (RuntimeError, OSError):
+        return False
+    if is_blank(img):
+        return False
+    lines = read_lines(img)
+    return _find_hold_pos(lines) is None and not _has_human_check(lines)
 
 
 def wait_human_check(hwnd, log: Log = print, timeout: float = HUMAN_WAIT,
@@ -476,11 +551,16 @@ def wait_human_check(hwnd, log: Log = print, timeout: float = HUMAN_WAIT,
         if is_hold and tries_used < hold_tries:
             tries_used += 1
             log(f"Nhấn giữ lần {tries_used}/{hold_tries} ({hold_seconds:g} giây)...")
+            gone = False
             try:
                 with MOUSE_LOCK:
-                    _hold_mouse(hwnd, hold_pos, hold_seconds)
+                    gone = _hold_mouse(hwnd, hold_pos, hold_seconds)
             except Exception as exc:  # noqa: BLE001
                 log(f"Lỗi khi nhấn giữ lần {tries_used}: {exc}")
+            if gone and _check_gone(hwnd):
+                # Bảng mất ngay trong lúc giữ + chụp lại vẫn không còn = đã qua, khỏi chờ thêm.
+                log("Bảng xác minh đã tắt (qua check).")
+                return True
             clear = 0
             continue
 
