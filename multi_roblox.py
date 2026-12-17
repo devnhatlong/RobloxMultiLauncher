@@ -375,8 +375,13 @@ class App:
                                  selectmode="extended", height=12)
         self.tree.heading("name", text="Tài khoản", anchor="w")
         self.tree.heading("status", text="Trạng thái", anchor="w")
-        self.tree.column("name", width=170, anchor="w")
-        self.tree.column("status", width=150, anchor="w")
+        self.tree.column("name", width=160, anchor="w")
+        self.tree.column("status", width=160, anchor="w")
+        # Màu dòng theo kết quả Auto check v2.
+        self.tree.tag_configure("pass", foreground=C_OK)       # dính check & đã qua
+        self.tree.tag_configure("nocheck", foreground=C_INFO)  # không dính check
+        self.tree.tag_configure("fail", foreground=C_ERR)      # lỗi / chưa qua
+        self.tree.tag_configure("run", foreground=C_FG)        # đang chạy
         sb = ttk.Scrollbar(list_box, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side="left", fill="both", expand=True)
@@ -398,7 +403,21 @@ class App:
         # ===== Bên phải: 2 tab, mỗi tab 1 nút bắt đầu riêng =====
         right = ttk.Frame(main, padding=(12, 0, 0, 0))
         right.pack(side="left", fill="y")
-        self.tabs = ttk.Notebook(right)
+        # Thanh tab tự vẽ (tab của ttk.Notebook bị lệch trên theme tối): 2 nút rộng bằng
+        # nhau, tab đang chọn có gạch xanh bên dưới. Notebook bên dưới ẩn phần tab đi.
+        self.tab_var = tk.IntVar(value=0)
+        tab_bar = ttk.Frame(right)
+        tab_bar.pack(fill="x")
+        tab_bar.columnconfigure((0, 1), weight=1, uniform="tab")
+        self.tab_lines: list[tk.Frame] = []
+        for i, text in enumerate(("Auto check v2", "Nhiều cửa sổ")):
+            ttk.Radiobutton(tab_bar, text=text, value=i, variable=self.tab_var,
+                            style="Tab.Toolbutton", command=self._on_tab_click).grid(
+                row=0, column=i, sticky="we")
+            line = tk.Frame(tab_bar, height=3, bg=C_BORDER)
+            line.grid(row=1, column=i, sticky="we")
+            self.tab_lines.append(line)
+        self.tabs = ttk.Notebook(right, style="Hidden.TNotebook")
         self.tabs.pack(fill="both", expand=True)
 
         # Biến dùng chung cho cả 2 tab (2 ô nhập cùng trỏ vào 1 biến).
@@ -452,6 +471,8 @@ class App:
             self.tabs.select(int(self.settings.get("Tab", "0")))
         except (ValueError, tk.TclError):
             pass
+        self.tab_var.set(self.tabs.index(self.tabs.select()))
+        self._paint_tab_lines()
         self.tabs.bind("<<NotebookTabChanged>>", lambda _e: self._save())
 
         ttk.Button(right, text="Đóng hết Roblox", command=self._kill_all).pack(
@@ -464,6 +485,15 @@ class App:
 
         self._refresh_accounts([s for s in self.settings.get("Selected", "").split(",") if s])
         self._toggle_multi(initial=True)
+
+    # ---- tab --------------------------------------------------------------
+    def _on_tab_click(self) -> None:
+        self.tabs.select(self.tab_var.get())
+        self._paint_tab_lines()
+
+    def _paint_tab_lines(self) -> None:
+        for i, line in enumerate(self.tab_lines):
+            line.config(bg=C_SEL if i == self.tab_var.get() else C_BORDER)
 
     # ---- helpers ----------------------------------------------------------
     def _int_setting(self, key: str, default: int) -> int:
@@ -588,6 +618,8 @@ class App:
 
         def work() -> None:
             ok = 0
+            n_check = 0    # acc dính check v2 & đã qua
+            n_nocheck = 0  # acc không dính check v2
             errors: list[str] = []
             try:
                 for i, (name, cookie) in enumerate(jobs, start=1):
@@ -597,7 +629,7 @@ class App:
                     try:
                         uri = None
                         if cookie:
-                            self._set_row_status(name, "Đang lấy ticket...")
+                            self._set_row_status(name, "Đang lấy ticket...", "run")
                             self._set_status(tag + "Đang lấy auth ticket...")
                             uri = build_launch_uri(get_auth_ticket(cookie), place_id)
                         self._set_status(tag + "Đang mở Roblox...")
@@ -606,11 +638,16 @@ class App:
                         if auto and name:
                             # Tuần tự: vào game -> qua check (hoặc vào game không có check)
                             # -> tắt -> acc tiếp theo.
-                            success, result = self._auto_run_account(name, before, proc.pid)
-                            self._set_row_status(name, f"{result} {time.strftime('%H:%M:%S')}")
+                            success, result, kind = self._auto_run_account(name, before, proc.pid)
+                            self._set_row_status(
+                                name, f"{result}  {time.strftime('%H:%M:%S')}", kind)
                             if success:
                                 ok += 1
-                            elif result != "Dừng":
+                                if kind == "pass":
+                                    n_check += 1
+                                else:
+                                    n_nocheck += 1
+                            elif kind != "stop":
                                 errors.append(f"{name}: {result}")
                         else:
                             ok += 1
@@ -620,18 +657,21 @@ class App:
                         errors.append(f"{name or i}: {ex}")
                         self._set_status(tag + f"lỗi: {ex}")
                         if name:
-                            self._set_row_status(name, f"Lỗi: {ex}")
+                            self._set_row_status(name, f"✗ Lỗi: {ex}", "fail")
                         continue  # lỗi thì không cần chờ delay
                     if i < n and auto:
                         nxt = jobs[i][0]
                         self._set_status(f"→ Sang acc tiếp theo: {nxt}"
                                          + (f" (sau {delay}s)" if delay else ""))
-                        self._set_row_status(nxt, "Chờ tới lượt...")
+                        self._set_row_status(nxt, "Chờ tới lượt...", "run")
                     if i < n and delay and self.run_stop.wait(delay):
                         break
                 if auto:
                     stopped = " (đã dừng)" if self.run_stop.is_set() else ""
-                    self._set_status(f"Auto check xong{stopped}: {ok}/{n} acc vào game OK.")
+                    self._set_status(
+                        f"Auto check xong{stopped}: {ok}/{n} OK — "
+                        f"{n_check} dính check v2 (đã bypass), {n_nocheck} không dính check"
+                        + (f", {len(errors)} lỗi" if errors else "") + ".")
                 else:
                     self._set_status(f"Đã mở {ok}/{n} cửa sổ Roblox."
                                      + (" Giữ app này mở để multi hoạt động." if multi else ""))
@@ -659,16 +699,20 @@ class App:
           3. không gặp check: thấy đã vào game (INGAME_FRAMES lần chụp liền, chờ thêm
              IN_GAME_WAIT giây) hoặc quá NO_CHECK_SECONDS giây -> xong,
           4. tắt cửa sổ game đó.
-        Trả về (thành công?, kết quả để hiện ở cột Trạng thái)."""
+        Trả về (thành công?, kết quả hiện ở cột Trạng thái, loại kết quả).
+        Loại: 'pass' = dính check v2 & đã qua, 'nocheck' = không dính check,
+              'fail' = lỗi/chưa qua, 'stop' = người dùng bấm Dừng."""
         def log(msg: str) -> None:
-            self._set_row_status(name, msg)
+            self._set_row_status(name, msg, "run")
             self._set_status(f"[{name}] {msg}")
 
         stop = self.run_stop
         log("Chờ cửa sổ game...")
         hwnd = hc.wait_new_window(before, pid, stop=stop)
         if not hwnd:
-            return False, "Dừng" if stop.is_set() else "Không thấy cửa sổ game ✗"
+            if stop.is_set():
+                return False, "Dừng", "stop"
+            return False, "Không thấy cửa sổ game ✗", "fail"
 
         try:
             log("Đang vào game...")
@@ -679,9 +723,9 @@ class App:
             last = ""
             while time.time() < deadline:
                 if stop.is_set():
-                    return False, "Dừng"
+                    return False, "Dừng", "stop"
                 if not hc.user32.IsWindow(hwnd):
-                    return False, "Cửa sổ game tự đóng ✗"
+                    return False, "Cửa sổ game tự đóng ✗", "fail"
                 try:
                     state, text = hc.screen_state(hwnd)
                 except Exception as ex:  # noqa: BLE001
@@ -692,18 +736,18 @@ class App:
                     log("Có check human → tự nhấn giữ")
                     passed = hc.wait_human_check(hwnd, log, stop=stop)
                     if stop.is_set():
-                        return False, "Dừng"
+                        return False, "Dừng", "stop"
                     if not passed:
-                        return False, "Check chưa qua ✗"
+                        return False, "✗ Dính check v2 — chưa qua", "fail"
                     # Bảng check biến mất = đã qua -> tắt luôn, không chờ vào hẳn game.
-                    return True, "Đã qua check ✓"
+                    return True, "✓ Dính check v2 — đã bypass", "pass"
                 if state == "error":
-                    return False, f"Lỗi vào game: {text} ✗"
+                    return False, f"✗ Lỗi vào game: {text}", "fail"
 
                 # Lâu rồi mà không gặp check (và không kẹt ở màn hình chính) -> sang acc tiếp.
                 if (passed is None and state != "home"
                         and time.time() - opened >= NO_CHECK_SECONDS):
-                    return True, "Vào game, không có check ✓"
+                    return True, "✓ Không dính check v2", "nocheck"
 
                 # Vào game = không còn check / tải / màn hình chính, liên tục vài lần chụp.
                 if state == "game" and time.time() - opened >= MIN_LOAD_SECONDS:
@@ -711,9 +755,10 @@ class App:
                     if ingame >= INGAME_FRAMES:
                         log(f"Đã vào game, chờ {IN_GAME_WAIT:g}s rồi tắt...")
                         if stop.wait(IN_GAME_WAIT):
-                            return False, "Dừng"
-                        return True, ("Đã qua check, vào game ✓" if passed
-                                      else "Vào game, không có check ✓")
+                            return False, "Dừng", "stop"
+                        if passed:
+                            return True, "✓ Dính check v2 — đã bypass", "pass"
+                        return True, "✓ Không dính check v2", "nocheck"
                 else:
                     ingame = 0
                     if state != last:
@@ -721,7 +766,7 @@ class App:
                              "game": "Đang vào game..."}.get(state, state))
                 last = state
                 time.sleep(1.0)
-            return False, "Hết giờ, chưa vào được game ✗"
+            return False, "✗ Hết giờ, chưa vào được game", "fail"
         finally:
             # Xong (hoặc lỗi / hết giờ) đều tắt game để sang acc tiếp theo.
             if hc.user32.IsWindow(hwnd):
@@ -735,17 +780,21 @@ class App:
 
     def _refresh_accounts(self, select: list[str] | None = None) -> None:
         old_status = {iid: self.tree.set(iid, "status") for iid in self.tree.get_children()}
+        old_tags = {iid: self.tree.item(iid, "tags") for iid in self.tree.get_children()}
         self.tree.delete(*self.tree.get_children())
         for name in self.cookies:
-            self.tree.insert("", "end", iid=name, values=(name, old_status.get(name, "")))
+            self.tree.insert("", "end", iid=name, values=(name, old_status.get(name, "")),
+                             tags=old_tags.get(name, ()))
         keep = [n for n in (select or []) if n in self.cookies]
         self.tree.selection_set(keep)
         self._update_count_state()
 
-    def _set_row_status(self, name: str, text: str) -> None:
+    def _set_row_status(self, name: str, text: str, tag: str | None = None) -> None:
         def apply() -> None:
             if self.tree.exists(name):
                 self.tree.set(name, "status", text)
+                if tag is not None:
+                    self.tree.item(name, tags=(tag,))
         self.root.after(0, apply)
 
     def _select_all(self) -> None:
@@ -904,6 +953,9 @@ C_BORDER = "#4a4a4a"
 C_FG = "#f0f0f0"
 C_MUTED = "#9a9a9a"
 C_SEL = "#0a7fc4"       # dòng đang chọn
+C_OK = "#5fd08a"        # kết quả: dính check v2 & đã qua (xanh lá)
+C_INFO = "#5fb0e8"      # kết quả: không dính check v2 (xanh dương)
+C_ERR = "#e0776b"       # kết quả: lỗi / chưa qua (đỏ)
 
 
 def dark_titlebar(win: tk.Misc) -> None:
@@ -965,11 +1017,24 @@ def apply_dark_theme(root: tk.Tk) -> None:
                  bordercolor=C_BORDER, lightcolor=C_PANEL, darkcolor=C_PANEL)
     st.map("Treeview.Heading", background=[("active", C_BTN_HOVER)])
 
-    st.configure("TNotebook", background=C_BG, bordercolor=C_BORDER, tabmargins=(0, 0, 0, 0))
-    st.configure("TNotebook.Tab", background=C_PANEL, foreground=C_MUTED, padding=(10, 4),
-                 bordercolor=C_BORDER, lightcolor=C_PANEL)
-    st.map("TNotebook.Tab", background=[("selected", C_BG), ("active", C_BTN_HOVER)],
-           foreground=[("selected", C_FG)], lightcolor=[("selected", C_BG)])
+    # Notebook không hiện tab (dùng thanh tab tự vẽ "Tab.Toolbutton" ở trên).
+    st.layout("Hidden.TNotebook.Tab", [])
+    st.configure("Hidden.TNotebook", background=C_BG, bordercolor=C_BORDER,
+                 lightcolor=C_BG, darkcolor=C_BG, tabmargins=(0, 0, 0, 0))
+    # Nút tab: chữ giữa, gạch dưới 2px (xanh khi chọn, viền xám khi không chọn).
+    st.layout("Tab.Toolbutton", [
+        ("Toolbutton.border", {"sticky": "nswe", "children": [
+            ("Toolbutton.padding", {"sticky": "nswe", "children": [
+                ("Toolbutton.label", {"sticky": "nswe"})]})]})])
+    st.configure("Tab.Toolbutton", background=C_PANEL, foreground=C_MUTED, anchor="center",
+                 padding=(8, 6), relief="flat", borderwidth=0,
+                 bordercolor=C_PANEL, lightcolor=C_PANEL, darkcolor=C_BORDER)
+    st.map("Tab.Toolbutton",
+           background=[("selected", C_BG), ("active", C_BTN_HOVER)],
+           foreground=[("selected", C_FG), ("active", C_FG)],
+           relief=[("selected", "flat")],
+           darkcolor=[("selected", C_SEL)], lightcolor=[("selected", C_BG)],
+           bordercolor=[("selected", C_BG)])
 
     st.configure("Vertical.TScrollbar", background=C_BTN, troughcolor=C_PANEL,
                  bordercolor=C_PANEL, arrowcolor=C_MUTED, lightcolor=C_BTN, darkcolor=C_BTN)
