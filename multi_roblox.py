@@ -373,8 +373,8 @@ class App:
         list_box.pack(fill="both", expand=True)
         self.tree = ttk.Treeview(list_box, columns=("name", "status"), show="headings",
                                  selectmode="extended", height=12)
-        self.tree.heading("name", text="Tài khoản")
-        self.tree.heading("status", text="Trạng thái")
+        self.tree.heading("name", text="Tài khoản", anchor="w")
+        self.tree.heading("status", text="Trạng thái", anchor="w")
         self.tree.column("name", width=170, anchor="w")
         self.tree.column("status", width=150, anchor="w")
         sb = ttk.Scrollbar(list_box, orient="vertical", command=self.tree.yview)
@@ -391,7 +391,7 @@ class App:
         ttk.Button(acc_btns, text="Xóa", command=self._remove_account).pack(side="left", padx=4)
         ttk.Button(acc_btns, text="Chọn hết", command=self._select_all).pack(side="left")
         ttk.Button(acc_btns, text="Bỏ chọn", command=self._select_none).pack(side="left", padx=4)
-        ttk.Label(left, foreground="gray", text=(
+        ttk.Label(left, foreground=C_MUTED, text=(
             "Ctrl/Shift + click để chọn nhiều. Không chọn = mở không đăng nhập.")).pack(
             anchor="w", pady=(4, 0))
 
@@ -413,9 +413,9 @@ class App:
         ttk.Label(t_auto, text="Delay (giây):").grid(row=1, column=0, sticky="w", pady=(6, 0))
         ttk.Spinbox(t_auto, from_=0, to=60, width=6, textvariable=self.delay_var).grid(
             row=1, column=1, sticky="w", pady=(6, 0))
-        self.auto_hint = ttk.Label(t_auto, foreground="gray", wraplength=190, justify="left")
+        self.auto_hint = ttk.Label(t_auto, foreground=C_MUTED, wraplength=190, justify="left")
         self.auto_hint.grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
-        ttk.Label(t_auto, foreground="gray", wraplength=190, justify="left", text=(
+        ttk.Label(t_auto, foreground=C_MUTED, wraplength=190, justify="left", text=(
             "Lần lượt từng acc: mở → qua check (hoặc vào game) → tắt → acc kế tiếp."
             if hc is not None else
             f"Cần cài: pip install pillow winocr\n({HC_ERROR})")).grid(
@@ -433,13 +433,13 @@ class App:
         ttk.Label(t_multi, text="Place ID:").grid(row=1, column=0, sticky="w", pady=(8, 0))
         ttk.Entry(t_multi, textvariable=self.place_var, width=14).grid(
             row=1, column=1, sticky="w", pady=(8, 0))
-        ttk.Label(t_multi, text="trống = mở app", foreground="gray").grid(
+        ttk.Label(t_multi, text="trống = mở app", foreground=C_MUTED).grid(
             row=2, column=1, sticky="w")
         ttk.Label(t_multi, text="Số cửa sổ:").grid(row=3, column=0, sticky="w", pady=(6, 0))
         self.count_var = tk.IntVar(value=self._int_setting("Count", 2))
         self.count_spin = ttk.Spinbox(t_multi, from_=1, to=50, width=6, textvariable=self.count_var)
         self.count_spin.grid(row=3, column=1, sticky="w", pady=(6, 0))
-        self.count_hint = ttk.Label(t_multi, foreground="gray")
+        self.count_hint = ttk.Label(t_multi, foreground=C_MUTED)
         self.count_hint.grid(row=4, column=0, columnspan=2, sticky="w")
         ttk.Label(t_multi, text="Delay (giây):").grid(row=5, column=0, sticky="w", pady=(6, 0))
         ttk.Spinbox(t_multi, from_=0, to=60, width=6, textvariable=self.delay_var).grid(
@@ -459,8 +459,8 @@ class App:
 
         # status bar phải pack trước khi main chiếm hết chỗ -> đặt bằng before=
         self.status_var = tk.StringVar(value="Sẵn sàng.")
-        ttk.Label(root, textvariable=self.status_var, relief="sunken", anchor="w",
-                  padding=(6, 2)).pack(fill="x", side="bottom", before=main)
+        ttk.Label(root, textvariable=self.status_var, anchor="w",
+                  style="Status.TLabel").pack(fill="x", side="bottom", before=main)
 
         self._refresh_accounts([s for s in self.settings.get("Selected", "").split(",") if s])
         self._toggle_multi(initial=True)
@@ -791,11 +791,14 @@ class App:
         dlg.transient(self.root)
         dlg.grab_set()
         dlg.resizable(False, False)
+        dark_titlebar(dlg)
 
         ttk.Label(dlg, padding=(10, 8, 10, 2), text=(
             "Dán cookie, mỗi dòng 1 cookie. Nhận các dạng: cookie, user:cookie, "
             "user:pass:cookie.")).pack(anchor="w")
-        box = tk.Text(dlg, width=80, height=10, wrap="none")
+        box = tk.Text(dlg, width=80, height=10, wrap="none", bg=C_PANEL, fg=C_FG,
+                      insertbackground=C_FG, relief="flat", highlightthickness=1,
+                      highlightbackground=C_BORDER, highlightcolor=C_SEL)
         box.pack(padx=10, pady=4)
         box.focus_set()
 
@@ -889,11 +892,99 @@ class App:
         self.root.destroy()
 
 
+# ---------------------------------------------------------------------------
+# Theme tối
+# ---------------------------------------------------------------------------
+C_BG = "#2b2b2b"        # nền cửa sổ
+C_PANEL = "#1e1e1e"     # nền danh sách / ô nhập lớn
+C_FIELD = "#3a3a3a"     # nền ô nhập
+C_BTN = "#1f1f1f"       # nền nút
+C_BTN_HOVER = "#383838"
+C_BORDER = "#4a4a4a"
+C_FG = "#f0f0f0"
+C_MUTED = "#9a9a9a"
+C_SEL = "#0a7fc4"       # dòng đang chọn
+
+
+def dark_titlebar(win: tk.Misc) -> None:
+    """Thanh tiêu đề tối (Windows 10 20H1+ / 11)."""
+    try:
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+        val = ctypes.c_int(1)
+        for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (mới / bản cũ)
+            if ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                    hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)) == 0:
+                break
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def apply_dark_theme(root: tk.Tk) -> None:
+    st = ttk.Style(root)
+    st.theme_use("clam")
+    font = ("Segoe UI", 9)
+    root.configure(bg=C_BG)
+    root.option_add("*Font", font)
+    # Widget tk thường (Text, menu thả xuống của Spinbox...) cũng theo màu tối.
+    for k, v in (("*Background", C_BG), ("*Foreground", C_FG),
+                 ("*Text.Background", C_PANEL), ("*Text.Foreground", C_FG),
+                 ("*Text.insertBackground", C_FG), ("*Text.selectBackground", C_SEL),
+                 ("*Toplevel.Background", C_BG)):
+        root.option_add(k, v)
+
+    st.configure(".", background=C_BG, foreground=C_FG, fieldbackground=C_FIELD,
+                 bordercolor=C_BORDER, lightcolor=C_BG, darkcolor=C_BG,
+                 troughcolor=C_PANEL, selectbackground=C_SEL, selectforeground="#ffffff",
+                 insertcolor=C_FG, font=font)
+    st.map(".", foreground=[("disabled", "#6a6a6a")])
+
+    st.configure("TButton", background=C_BTN, foreground=C_FG, bordercolor=C_BORDER,
+                 lightcolor=C_BTN, darkcolor=C_BTN, padding=(10, 4), relief="flat")
+    st.map("TButton",
+           background=[("disabled", C_BG), ("pressed", "#454545"), ("active", C_BTN_HOVER)],
+           lightcolor=[("active", C_BTN_HOVER)], darkcolor=[("active", C_BTN_HOVER)],
+           bordercolor=[("focus", "#6a6a6a")])
+
+    for w in ("TEntry", "TSpinbox"):
+        st.configure(w, fieldbackground=C_FIELD, foreground=C_FG, bordercolor=C_BORDER,
+                     lightcolor=C_FIELD, darkcolor=C_FIELD, arrowcolor=C_FG,
+                     background=C_BTN, insertcolor=C_FG)
+        st.map(w, fieldbackground=[("disabled", C_BG)], bordercolor=[("focus", C_SEL)],
+               lightcolor=[("focus", C_SEL)])
+
+    st.configure("TCheckbutton", background=C_BG, foreground=C_FG,
+                 indicatorbackground=C_FIELD, indicatorforeground="#ffffff")
+    st.map("TCheckbutton", background=[("active", C_BG)],
+           indicatorbackground=[("selected", C_SEL), ("active", "#4a4a4a")])
+
+    st.configure("Treeview", background=C_PANEL, fieldbackground=C_PANEL, foreground=C_FG,
+                 bordercolor=C_BORDER, lightcolor=C_PANEL, darkcolor=C_PANEL, rowheight=22)
+    st.map("Treeview", background=[("selected", C_SEL)], foreground=[("selected", "#ffffff")])
+    st.configure("Treeview.Heading", background=C_PANEL, foreground=C_FG, relief="flat",
+                 bordercolor=C_BORDER, lightcolor=C_PANEL, darkcolor=C_PANEL)
+    st.map("Treeview.Heading", background=[("active", C_BTN_HOVER)])
+
+    st.configure("TNotebook", background=C_BG, bordercolor=C_BORDER, tabmargins=(0, 0, 0, 0))
+    st.configure("TNotebook.Tab", background=C_PANEL, foreground=C_MUTED, padding=(10, 4),
+                 bordercolor=C_BORDER, lightcolor=C_PANEL)
+    st.map("TNotebook.Tab", background=[("selected", C_BG), ("active", C_BTN_HOVER)],
+           foreground=[("selected", C_FG)], lightcolor=[("selected", C_BG)])
+
+    st.configure("Vertical.TScrollbar", background=C_BTN, troughcolor=C_PANEL,
+                 bordercolor=C_PANEL, arrowcolor=C_MUTED, lightcolor=C_BTN, darkcolor=C_BTN)
+    st.map("Vertical.TScrollbar", background=[("active", C_BTN_HOVER)])
+    st.configure("TSeparator", background=C_BORDER)
+    st.configure("Status.TLabel", background=C_PANEL, foreground=C_MUTED, padding=(8, 3))
+
+
 def main() -> None:
     if hc is not None:
         hc.enable_dpi_awareness()  # tọa độ chụp/nhấn giữ đúng trên màn hình scale 125%/150%
     root = tk.Tk()
+    apply_dark_theme(root)
     App(root)
+    dark_titlebar(root)
     root.mainloop()
 
 
