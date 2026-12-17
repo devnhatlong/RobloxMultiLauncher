@@ -16,13 +16,18 @@ from __future__ import annotations
 
 import ctypes
 import glob
+import json
 import os
+import random
 import subprocess
 import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import messagebox, ttk
+import urllib.error
+import urllib.parse
+import urllib.request
+from tkinter import filedialog, messagebox, ttk
 
 APP_TITLE = "Multi Roblox Launcher"
 
@@ -203,11 +208,123 @@ def kill_all_roblox(wait: float = 5.0) -> None:
     time.sleep(0.3)  # cho Windows nhả hẳn mutex/event của client cũ
 
 
-def open_window(exe: str, multi: bool) -> subprocess.Popen:
-    """Mở 1 cửa sổ Roblox Player (giống shortcut "Roblox Player" ở Start menu)."""
+def open_window(exe: str, multi: bool, uri: str | None = None) -> subprocess.Popen:
+    """Mở 1 cửa sổ Roblox Player. uri=None -> giống shortcut "Roblox Player" ở
+    Start menu (không đăng nhập); có uri -> đăng nhập bằng auth ticket."""
     if multi:
         clear_active_window(exe)
-    return subprocess.Popen([exe], cwd=os.path.dirname(exe))
+    args = [exe, uri] if uri else [exe]
+    return subprocess.Popen(args, cwd=os.path.dirname(exe))
+
+
+# ---------------------------------------------------------------------------
+# Cookie login (.ROBLOSECURITY -> auth ticket -> roblox-player: launch string)
+# ---------------------------------------------------------------------------
+_TIMEOUT = 30
+_USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+               "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+_COOKIES_PATH = os.path.join(_base_dir(), "cookies.txt")
+
+
+def _http(url: str, cookie: str, method: str = "GET",
+          headers: dict[str, str] | None = None, body: bytes | None = None):
+    """Trả về (status, headers, text). Không raise với HTTP 4xx/5xx."""
+    h = {"User-Agent": _USER_AGENT, "Cookie": f".ROBLOSECURITY={cookie.strip()}"}
+    h.update(headers or {})
+    req = urllib.request.Request(url, data=body, headers=h, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=_TIMEOUT) as r:
+            return r.status, r.headers, r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers, e.read().decode("utf-8", "replace")
+
+
+def get_user(cookie: str) -> tuple[int, str]:
+    """Kiểm tra cookie, trả về (user_id, username)."""
+    status, _, text = _http("https://users.roblox.com/v1/users/authenticated", cookie)
+    if status == 401:
+        raise RuntimeError("Cookie sai hoặc đã hết hạn (401).")
+    if status != 200:
+        raise RuntimeError(f"HTTP {status}: {text[:150]}")
+    data = json.loads(text)
+    return int(data["id"]), data["name"]
+
+
+def get_auth_ticket(cookie: str) -> str:
+    """Đổi cookie lấy auth ticket dùng 1 lần."""
+    url = "https://auth.roblox.com/v1/authentication-ticket"
+    headers = {
+        "Referer": "https://www.roblox.com/",
+        "Origin": "https://www.roblox.com",
+        "Content-Type": "application/json",
+        "RBXAuthenticationNegotiation": "1",
+    }
+    # Lần đầu trả 403 + x-csrf-token; gọi lại kèm token.
+    status, resp_headers, text = _http(url, cookie, "POST", headers, b"{}")
+    csrf = resp_headers.get("x-csrf-token")
+    if csrf:
+        headers["X-CSRF-TOKEN"] = csrf
+        status, resp_headers, text = _http(url, cookie, "POST", headers, b"{}")
+    ticket = resp_headers.get("rbx-authentication-ticket")
+    if not ticket:
+        if status == 401:
+            raise RuntimeError("Cookie sai hoặc đã hết hạn (401).")
+        raise RuntimeError(f"Không lấy được auth ticket (HTTP {status}): {text[:150]}")
+    return ticket
+
+
+def build_launch_uri(ticket: str, place_id: str = "") -> str:
+    """Không có place_id -> mở màn hình chính của app (đã đăng nhập)."""
+    tracker = random.randint(100_000_000_000, 999_999_999_999)
+    now = int(time.time() * 1000)
+    if not place_id:
+        parts = ["roblox-player:1", "launchmode:app", f"gameinfo:{ticket}",
+                 f"launchtime:{now}", f"browsertrackerid:{tracker}"]
+    else:
+        q = urllib.parse.urlencode({"request": "RequestGame", "browserTrackerId": tracker,
+                                    "placeId": place_id, "isPlayTogetherGame": "false"})
+        launcher = urllib.parse.quote(
+            f"https://www.roblox.com/Game/PlaceLauncher.ashx?{q}", safe="")
+        parts = ["roblox-player:1", "launchmode:play", f"gameinfo:{ticket}",
+                 f"launchtime:{now}", f"placelauncherurl:{launcher}",
+                 f"browsertrackerid:{tracker}"]
+    parts += ["robloxLocale:en_us", "gameLocale:en_us", "channel:"]
+    return "+".join(parts)
+
+
+def extract_cookie(line: str) -> str | None:
+    """Lấy cookie từ 1 dòng: 'cookie', 'user:cookie' hoặc 'user:pass:cookie'."""
+    line = (line or "").strip()
+    if not line:
+        return None
+    marker = line.find("_|WARNING")
+    if marker >= 0:
+        return line[marker:].strip()
+    if ":" not in line and len(line) > 100:  # cookie không có phần cảnh báo
+        return line
+    return None
+
+
+def load_cookies() -> dict[str, str]:
+    """cookies.txt: mỗi dòng 'username:cookie'."""
+    out: dict[str, str] = {}
+    try:
+        with open(_COOKIES_PATH, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if ":" in line:
+                    name, _, cookie = line.partition(":")
+                    if name and cookie:
+                        out[name.strip()] = cookie.strip()
+    except OSError:
+        pass
+    return out
+
+
+def save_cookies(cookies: dict[str, str]) -> None:
+    with open(_COOKIES_PATH, "w", encoding="utf-8") as f:
+        for name, cookie in cookies.items():
+            f.write(f"{name}:{cookie}\n")
 
 
 # ---------------------------------------------------------------------------
@@ -220,36 +337,83 @@ class App:
         self.busy = False
 
         root.title(APP_TITLE)
-        root.resizable(False, False)
+        root.minsize(620, 360)
         root.protocol("WM_DELETE_WINDOW", self._on_close)
 
-        frm = ttk.Frame(root, padding=12)
-        frm.pack(fill="both", expand=True)
+        main = ttk.Frame(root, padding=10)
+        main.pack(fill="both", expand=True)
 
+        # ===== Bên trái: danh sách tài khoản (chọn 1 hoặc nhiều) =====
+        self.cookies = load_cookies()
+        left = ttk.Frame(main)
+        left.pack(side="left", fill="both", expand=True)
+
+        list_box = ttk.Frame(left)
+        list_box.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(list_box, columns=("name", "status"), show="headings",
+                                 selectmode="extended", height=12)
+        self.tree.heading("name", text="Tài khoản")
+        self.tree.heading("status", text="Trạng thái")
+        self.tree.column("name", width=170, anchor="w")
+        self.tree.column("status", width=150, anchor="w")
+        sb = ttk.Scrollbar(list_box, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="left", fill="y")
+        self.tree.bind("<<TreeviewSelect>>", lambda _e: self._on_selection_change())
+        self.tree.bind("<Escape>", lambda _e: self._select_none())
+        self.tree.bind("<Delete>", lambda _e: self._remove_account())
+
+        acc_btns = ttk.Frame(left)
+        acc_btns.pack(fill="x", pady=(6, 0))
+        ttk.Button(acc_btns, text="+ Thêm cookie", command=self._add_cookie_dialog).pack(side="left")
+        ttk.Button(acc_btns, text="Xóa", command=self._remove_account).pack(side="left", padx=4)
+        ttk.Button(acc_btns, text="Chọn hết", command=self._select_all).pack(side="left")
+        ttk.Button(acc_btns, text="Bỏ chọn", command=self._select_none).pack(side="left", padx=4)
+        ttk.Label(left, foreground="gray", text=(
+            "Ctrl/Shift + click để chọn nhiều. Không chọn = mở không đăng nhập.")).pack(
+            anchor="w", pady=(4, 0))
+
+        # ===== Bên phải: tùy chọn mở =====
+        frm = ttk.Frame(main, padding=(14, 0, 0, 0))
+        frm.pack(side="left", fill="y")
+
+        ttk.Label(frm, text="Place ID:").grid(row=1, column=0, sticky="w")
+        self.place_var = tk.StringVar(value=self.settings.get("PlaceId", ""))
+        ttk.Entry(frm, textvariable=self.place_var, width=14).grid(row=1, column=1, sticky="w")
+        ttk.Label(frm, text="trống = mở app", foreground="gray").grid(
+            row=2, column=1, sticky="w")
+
+        ttk.Separator(frm).grid(row=3, column=0, columnspan=2, sticky="we", pady=8)
+
+        # --- Multi ---
         self.multi_var = tk.BooleanVar(value=self.settings.get("Multiple", "1") == "1")
         ttk.Checkbutton(frm, text="Multi Roblox", variable=self.multi_var,
-                        command=self._toggle_multi).grid(row=0, column=0, columnspan=2, sticky="w")
+                        command=self._toggle_multi).grid(row=4, column=0, columnspan=2, sticky="w")
 
-        ttk.Label(frm, text="Số cửa sổ:").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        ttk.Label(frm, text="Số cửa sổ:").grid(row=5, column=0, sticky="w", pady=(8, 0))
         self.count_var = tk.IntVar(value=self._int_setting("Count", 2))
         self.count_spin = ttk.Spinbox(frm, from_=1, to=50, width=6, textvariable=self.count_var)
-        self.count_spin.grid(row=1, column=1, sticky="w", pady=(8, 0))
+        self.count_spin.grid(row=5, column=1, sticky="w", pady=(8, 0))
+        self.count_hint = ttk.Label(frm, foreground="gray")
+        self.count_hint.grid(row=6, column=0, columnspan=2, sticky="w")
 
-        ttk.Label(frm, text="Delay (giây):").grid(row=2, column=0, sticky="w", pady=(6, 0))
+        ttk.Label(frm, text="Delay (giây):").grid(row=7, column=0, sticky="w", pady=(6, 0))
         self.delay_var = tk.IntVar(value=self._int_setting("Delay", 3))
         ttk.Spinbox(frm, from_=0, to=60, width=6, textvariable=self.delay_var).grid(
-            row=2, column=1, sticky="w", pady=(6, 0))
+            row=7, column=1, sticky="w", pady=(6, 0))
 
-        btns = ttk.Frame(frm)
-        btns.grid(row=3, column=0, columnspan=2, pady=(12, 0), sticky="we")
-        self.play_btn = ttk.Button(btns, text="▶ Mở Roblox", command=self._play)
-        self.play_btn.pack(side="left")
-        ttk.Button(btns, text="Đóng hết Roblox", command=self._kill_all).pack(side="left", padx=6)
+        self.play_btn = ttk.Button(frm, text="▶ Mở Roblox", command=self._play)
+        self.play_btn.grid(row=8, column=0, columnspan=2, sticky="we", pady=(14, 0), ipady=4)
+        ttk.Button(frm, text="Đóng hết Roblox", command=self._kill_all).grid(
+            row=9, column=0, columnspan=2, sticky="we", pady=(6, 0))
 
+        # status bar phải pack trước khi main chiếm hết chỗ -> đặt bằng before=
         self.status_var = tk.StringVar(value="Sẵn sàng.")
         ttk.Label(root, textvariable=self.status_var, relief="sunken", anchor="w",
-                  padding=(6, 2)).pack(fill="x", side="bottom")
+                  padding=(6, 2)).pack(fill="x", side="bottom", before=main)
 
+        self._refresh_accounts([s for s in self.settings.get("Selected", "").split(",") if s])
         self._toggle_multi(initial=True)
 
     # ---- helpers ----------------------------------------------------------
@@ -264,6 +428,8 @@ class App:
 
     def _save(self) -> None:
         self.settings["Multiple"] = "1" if self.multi_var.get() else "0"
+        self.settings["Selected"] = ",".join(self._selected_names())
+        self.settings["PlaceId"] = self.place_var.get().strip()
         try:
             self.settings["Count"] = str(int(self.count_var.get()))
             self.settings["Delay"] = str(int(self.delay_var.get()))
@@ -273,8 +439,8 @@ class App:
 
     # ---- multi toggle -----------------------------------------------------
     def _toggle_multi(self, initial: bool = False) -> None:
+        self._update_count_state()
         if self.multi_var.get():
-            self.count_spin.state(["!disabled"])
             if roblox_count() > 0 and not multi_enabled() and initial:
                 # Lúc mở app: không tự đóng game đang chơi; bấm Mở Roblox sẽ tự đóng.
                 self.status_var.set("Multi: Roblox đang chạy, bấm Mở Roblox sẽ tự đóng & bật multi.")
@@ -289,7 +455,6 @@ class App:
             else:
                 self.status_var.set("Không bật được multi-instance.")
         else:
-            self.count_spin.state(["disabled"])
             disable_multi_instance()
             self.status_var.set("Multi Roblox: TẮT.")
         if not initial:
@@ -309,7 +474,25 @@ class App:
         if n < 1:
             messagebox.showwarning(APP_TITLE, "Số cửa sổ phải >= 1.")
             return
+        place_id = self.place_var.get().strip()
+        if place_id and not place_id.isdigit():
+            messagebox.showwarning(APP_TITLE, "Place ID phải là số.")
+            return
         self._save()
+
+        # Danh sách cửa sổ cần mở: (tên tài khoản | None, cookie | None)
+        selected = self._selected_names()
+        if selected:
+            jobs = [(name, self.cookies[name]) for name in selected]  # mỗi acc 1 cửa sổ
+        else:
+            jobs = [(None, None)] * n  # không chọn acc -> N cửa sổ không đăng nhập
+        if not multi and len(jobs) > 1:
+            if not messagebox.askyesno(
+                    APP_TITLE, f"Đang chọn {len(jobs)} tài khoản nhưng Multi Roblox đang TẮT, "
+                               f"chỉ mở được 1 cửa sổ ({jobs[0][0]}).\n\nTiếp tục?"):
+                return
+            jobs = jobs[:1]
+        n = len(jobs)
 
         try:
             exe = find_player_exe()
@@ -333,22 +516,176 @@ class App:
         def work() -> None:
             ok = 0
             try:
-                for i in range(1, n + 1):
-                    self._set_status(f"Đang mở cửa sổ {i}/{n}...")
+                errors: list[str] = []
+                for i, (name, cookie) in enumerate(jobs, start=1):
+                    tag = f"[{i}/{n}{' ' + name if name else ''}] "
                     try:
-                        open_window(exe, multi)
+                        uri = None
+                        if cookie:
+                            self._set_row_status(name, "Đang lấy ticket...")
+                            self._set_status(tag + "Đang lấy auth ticket...")
+                            uri = build_launch_uri(get_auth_ticket(cookie), place_id)
+                        self._set_status(tag + "Đang mở Roblox...")
+                        open_window(exe, multi, uri)
                         ok += 1
+                        if name:
+                            self._set_row_status(name, "Đã mở " + time.strftime("%H:%M:%S"))
                     except Exception as ex:  # noqa: BLE001
-                        self._set_status(f"Cửa sổ {i}/{n} lỗi: {ex}")
+                        errors.append(f"{name or i}: {ex}")
+                        self._set_status(tag + f"lỗi: {ex}")
+                        if name:
+                            self._set_row_status(name, f"Lỗi: {ex}")
+                        continue  # lỗi thì không cần chờ delay
                     if i < n and delay:
                         time.sleep(delay)
                 self._set_status(f"Đã mở {ok}/{n} cửa sổ Roblox."
                                  + (" Giữ app này mở để multi hoạt động." if multi else ""))
+                if errors:
+                    msg = "\n".join(errors[:15])
+                    self.root.after(0, lambda: messagebox.showwarning(
+                        APP_TITLE, f"Có {len(errors)} cửa sổ lỗi:\n\n{msg}"))
             finally:
                 self.busy = False
                 self.root.after(0, lambda: self.play_btn.state(["!disabled"]))
 
         threading.Thread(target=work, daemon=True).start()
+
+    # ---- cookie accounts --------------------------------------------------
+    def _selected_names(self) -> list[str]:
+        """Tài khoản đang chọn, theo thứ tự trong danh sách."""
+        sel = set(self.tree.selection())
+        return [iid for iid in self.tree.get_children() if iid in sel]
+
+    def _refresh_accounts(self, select: list[str] | None = None) -> None:
+        old_status = {iid: self.tree.set(iid, "status") for iid in self.tree.get_children()}
+        self.tree.delete(*self.tree.get_children())
+        for name in self.cookies:
+            self.tree.insert("", "end", iid=name, values=(name, old_status.get(name, "")))
+        keep = [n for n in (select or []) if n in self.cookies]
+        self.tree.selection_set(keep)
+        self._update_count_state()
+
+    def _set_row_status(self, name: str, text: str) -> None:
+        def apply() -> None:
+            if self.tree.exists(name):
+                self.tree.set(name, "status", text)
+        self.root.after(0, apply)
+
+    def _select_all(self) -> None:
+        self.tree.selection_set(self.tree.get_children())
+
+    def _select_none(self) -> None:
+        self.tree.selection_remove(self.tree.selection())
+
+    def _on_selection_change(self) -> None:
+        self._update_count_state()
+        self._save()
+
+    def _update_count_state(self) -> None:
+        """Chọn tài khoản -> mỗi acc 1 cửa sổ, ô Số cửa sổ không dùng."""
+        k = len(self.tree.selection())
+        if k:
+            self.count_spin.state(["disabled"])
+            self.count_hint.config(text=f"→ {k} acc đã chọn (1 cửa sổ/acc)")
+        else:
+            self.count_spin.state(["!disabled" if self.multi_var.get() else "disabled"])
+            self.count_hint.config(text="→ không đăng nhập")
+
+    def _remove_account(self) -> None:
+        names = self._selected_names()
+        if not names:
+            messagebox.showinfo(APP_TITLE, "Chọn tài khoản trong danh sách để xóa.")
+            return
+        label = names[0] if len(names) == 1 else f"{len(names)} tài khoản"
+        if not messagebox.askyesno(APP_TITLE, f"Xóa cookie của {label}?"):
+            return
+        for name in names:
+            self.cookies.pop(name, None)
+        save_cookies(self.cookies)
+        self._refresh_accounts()
+        self._save()
+        self.status_var.set(f"Đã xóa {label}.")
+
+    def _add_cookie_dialog(self) -> None:
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Thêm cookie")
+        dlg.transient(self.root)
+        dlg.grab_set()
+        dlg.resizable(False, False)
+
+        ttk.Label(dlg, padding=(10, 8, 10, 2), text=(
+            "Dán cookie, mỗi dòng 1 cookie. Nhận các dạng: cookie, user:cookie, "
+            "user:pass:cookie.")).pack(anchor="w")
+        box = tk.Text(dlg, width=80, height=10, wrap="none")
+        box.pack(padx=10, pady=4)
+        box.focus_set()
+
+        info = tk.StringVar()
+        ttk.Label(dlg, textvariable=info, padding=(10, 0)).pack(anchor="w")
+
+        row = ttk.Frame(dlg, padding=10)
+        row.pack(fill="x")
+
+        def from_file() -> None:
+            path = filedialog.askopenfilename(
+                parent=dlg, title="Chọn file cookie",
+                filetypes=[("Text files", "*.txt"), ("All files", "*.*")])
+            if not path:
+                return
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    content = f.read()
+            except OSError as ex:
+                messagebox.showerror(APP_TITLE, f"Không đọc được file:\n{ex}", parent=dlg)
+                return
+            if box.get("1.0", "end-1c").strip():
+                box.insert("end", "\n")
+            box.insert("end", content)
+
+        def add() -> None:
+            raw = box.get("1.0", "end-1c").splitlines()
+            cookies = [c for c in (extract_cookie(l) for l in raw) if c]
+            if not cookies:
+                messagebox.showwarning(
+                    APP_TITLE, "Không tìm thấy cookie nào (cookie bắt đầu bằng _|WARNING).",
+                    parent=dlg)
+                return
+            add_btn.state(["disabled"])
+            info.set(f"Đang kiểm tra {len(cookies)} cookie...")
+
+            def work() -> None:
+                added: list[str] = []
+                bad: list[str] = []
+                for i, c in enumerate(cookies, start=1):
+                    self.root.after(0, lambda i=i: info.set(f"Đang kiểm tra {i}/{len(cookies)}..."))
+                    try:
+                        _, name = get_user(c)
+                        added.append(name)
+                        self.cookies[name] = c
+                    except Exception as ex:  # noqa: BLE001
+                        bad.append(f"Dòng {i}: {ex}")
+
+                def done() -> None:
+                    if added:
+                        save_cookies(self.cookies)
+                        self._refresh_accounts(self._selected_names())
+                        self._save()
+                    msg = f"Đã thêm {len(added)} tài khoản."
+                    if bad:
+                        msg += f"\n\n{len(bad)} cookie lỗi:\n" + "\n".join(bad[:15])
+                    self.status_var.set(f"Đã thêm {len(added)} tài khoản.")
+                    if dlg.winfo_exists():
+                        dlg.destroy()
+                    (messagebox.showwarning if bad else messagebox.showinfo)(APP_TITLE, msg)
+
+                self.root.after(0, done)
+
+            threading.Thread(target=work, daemon=True).start()
+
+        ttk.Button(row, text="Từ file...", command=from_file).pack(side="left")
+        ttk.Button(row, text="Hủy", command=dlg.destroy).pack(side="right")
+        add_btn = ttk.Button(row, text="Thêm", command=add)
+        add_btn.pack(side="right", padx=6)
 
     def _kill_all(self) -> None:
         if roblox_count() == 0:
