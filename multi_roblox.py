@@ -29,7 +29,16 @@ import urllib.parse
 import urllib.request
 from tkinter import filedialog, messagebox, ttk
 
+try:  # Auto check v2 cần pillow + winocr; thiếu thì app vẫn chạy, chỉ tắt tính năng này
+    import human_check as hc
+    HC_ERROR = ""
+except Exception as _ex:  # noqa: BLE001
+    hc = None
+    HC_ERROR = str(_ex)
+
 APP_TITLE = "Multi Roblox Launcher"
+# Auto check v2: canh cửa sổ game bấy nhiêu giây sau khi nó hiện ra để bắt bảng check human.
+AUTO_WATCH = 90
 
 
 # ---------------------------------------------------------------------------
@@ -335,6 +344,7 @@ class App:
         self.root = root
         self.settings = load_settings()
         self.busy = False
+        self.stop_event = threading.Event()  # dừng các luồng Auto check khi đóng app
 
         root.title(APP_TITLE)
         root.minsize(620, 360)
@@ -377,6 +387,11 @@ class App:
         # ===== Bên phải: tùy chọn mở =====
         frm = ttk.Frame(main, padding=(14, 0, 0, 0))
         frm.pack(side="left", fill="y")
+
+        self.auto_var = tk.BooleanVar(value=self.settings.get("AutoCheck", "0") == "1")
+        ttk.Checkbutton(frm, text="Auto check v2", variable=self.auto_var,
+                        command=self._toggle_auto).grid(row=0, column=0, columnspan=2,
+                                                        sticky="w", pady=(0, 6))
 
         ttk.Label(frm, text="Place ID:").grid(row=1, column=0, sticky="w")
         self.place_var = tk.StringVar(value=self.settings.get("PlaceId", ""))
@@ -428,6 +443,7 @@ class App:
 
     def _save(self) -> None:
         self.settings["Multiple"] = "1" if self.multi_var.get() else "0"
+        self.settings["AutoCheck"] = "1" if self.auto_var.get() else "0"
         self.settings["Selected"] = ",".join(self._selected_names())
         self.settings["PlaceId"] = self.place_var.get().strip()
         try:
@@ -482,6 +498,15 @@ class App:
 
         # Danh sách cửa sổ cần mở: (tên tài khoản | None, cookie | None)
         selected = self._selected_names()
+        auto = self.auto_var.get()
+        if auto:
+            if hc is None:
+                messagebox.showerror(APP_TITLE, "Auto check v2 cần cài thêm thư viện:\n\n"
+                                     f"pip install pillow winocr\n\n({HC_ERROR})")
+                return
+            if not selected or not place_id:
+                messagebox.showwarning(APP_TITLE, "Auto check v2: chọn tài khoản và nhập Place ID.")
+                return
         if selected:
             jobs = [(name, self.cookies[name]) for name in selected]  # mỗi acc 1 cửa sổ
         else:
@@ -526,10 +551,14 @@ class App:
                             self._set_status(tag + "Đang lấy auth ticket...")
                             uri = build_launch_uri(get_auth_ticket(cookie), place_id)
                         self._set_status(tag + "Đang mở Roblox...")
-                        open_window(exe, multi, uri)
+                        before = set(hc.roblox_windows()) if auto else set()
+                        proc = open_window(exe, multi, uri)
                         ok += 1
                         if name:
                             self._set_row_status(name, "Đã mở " + time.strftime("%H:%M:%S"))
+                        if auto and name:
+                            threading.Thread(target=self._auto_check,
+                                             args=(name, before, proc.pid), daemon=True).start()
                     except Exception as ex:  # noqa: BLE001
                         errors.append(f"{name or i}: {ex}")
                         self._set_status(tag + f"lỗi: {ex}")
@@ -549,6 +578,60 @@ class App:
                 self.root.after(0, lambda: self.play_btn.state(["!disabled"]))
 
         threading.Thread(target=work, daemon=True).start()
+
+    # ---- Auto check v2 ----------------------------------------------------
+    def _toggle_auto(self) -> None:
+        if self.auto_var.get() and hc is None:
+            self.auto_var.set(False)
+            messagebox.showerror(APP_TITLE, "Auto check v2 cần cài thêm thư viện:\n\n"
+                                 f"pip install pillow winocr\n\n({HC_ERROR})")
+            return
+        self.status_var.set("Auto check v2: " + ("BẬT — chọn acc + nhập Place ID rồi Mở Roblox."
+                                                 if self.auto_var.get() else "TẮT."))
+        self._save()
+
+    def _auto_check(self, name: str, before: set[int], pid: int) -> None:
+        """Chờ cửa sổ game của `name` hiện ra rồi canh AUTO_WATCH giây: có bảng check
+        human ('Press and hold' / 'Nhấn và giữ') thì tự nhấn giữ để qua."""
+        def log(msg: str) -> None:
+            self._set_row_status(name, msg)
+            self._set_status(f"[{name}] {msg}")
+
+        stop = self.stop_event
+        log("Chờ cửa sổ game...")
+        hwnd = hc.wait_new_window(before, pid, stop=stop)
+        if not hwnd:
+            if not stop.is_set():
+                log("Không thấy cửa sổ game")
+            return
+        log("Đang vào game, canh check human...")
+        deadline = time.time() + AUTO_WATCH
+        passed: bool | None = None  # None = không gặp check
+        while time.time() < deadline and not stop.is_set():
+            if not hc.user32.IsWindow(hwnd):
+                log("Cửa sổ đã đóng")
+                return
+            try:
+                found = hc.detect(hwnd)
+            except Exception as ex:  # noqa: BLE001
+                log(f"Lỗi OCR: {ex}")
+                return
+            if found:
+                log("Có check human → tự nhấn giữ")
+                passed = hc.wait_human_check(hwnd, log, stop=stop)
+                if not passed:
+                    break
+                deadline = time.time() + 20  # canh thêm chút phòng bảng hiện lại
+                continue
+            time.sleep(2)
+        if stop.is_set():
+            return
+        if passed is False:
+            log("Check chưa qua ✗ (nhấn giữ thủ công)")
+        elif passed:
+            log("Đã qua check ✓ " + time.strftime("%H:%M:%S"))
+        else:
+            log("Vào game, không có check ✓")
 
     # ---- cookie accounts --------------------------------------------------
     def _selected_names(self) -> list[str]:
@@ -705,11 +788,14 @@ class App:
                     "Đóng app sẽ tắt Multi Roblox (các cửa sổ đang mở vẫn chạy, "
                     "nhưng mở thêm sẽ bị chặn). Vẫn đóng?"):
                 return
+        self.stop_event.set()
         disable_multi_instance()
         self.root.destroy()
 
 
 def main() -> None:
+    if hc is not None:
+        hc.enable_dpi_awareness()  # tọa độ chụp/nhấn giữ đúng trên màn hình scale 125%/150%
     root = tk.Tk()
     App(root)
     root.mainloop()

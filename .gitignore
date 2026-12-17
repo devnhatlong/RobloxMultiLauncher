@@ -1,0 +1,15 @@
+# Dữ liệu cá nhân - KHÔNG đẩy lên git
+cookies.txt
+settings.ini
+
+# Python
+__pycache__/
+*.pyc
+
+# Build
+build/
+dist/
+*.spec
+
+# Claude Code local settings
+.claude/settings.local.json
