@@ -39,12 +39,11 @@ except Exception as _ex:  # noqa: BLE001
 APP_TITLE = "Multi Roblox Launcher"
 # Auto check v2: canh cửa sổ game bấy nhiêu giây sau khi nó hiện ra để bắt bảng check human.
 AUTO_WATCH = 90
-# Vào game rồi chờ bấy nhiêu giây thì tắt game, sang acc tiếp theo.
-IN_GAME_WAIT = 3
-# Coi là đã vào game khi bấy nhiêu lần chụp liền (mỗi ~1-2s) không còn check / màn tải.
-INGAME_FRAMES = 3
+# Coi là đã vào game / qua bypass khi thấy nền đen "Loading World" (hoặc màn game)
+# ổn định bấy nhiêu lần chụp liền (mỗi ~1s).
+INGAME_FRAMES = 2
 # Cửa sổ mới hiện ra chưa tính là vào game trong bấy nhiêu giây đầu (màn hình khởi động).
-MIN_LOAD_SECONDS = 6
+MIN_LOAD_SECONDS = 5
 # Cửa sổ game mở được bấy nhiêu giây mà chưa từng thấy check human (và không kẹt ở màn hình
 # chính / lỗi) -> coi như vào game không có check, tắt và sang acc tiếp theo.
 # (Nhiều game có màn loading riêng nên OCR có thể không bao giờ ra trạng thái 'game'.)
@@ -706,12 +705,12 @@ class App:
         threading.Thread(target=work, daemon=True).start()
 
     # ---- Auto check v2 ----------------------------------------------------
-    def _auto_run_account(self, name: str, before: set[int], pid: int) -> tuple[bool, str]:
+    def _auto_run_account(self, name: str, before: set[int], pid: int) -> tuple[bool, str, str]:
         """Auto check v2 cho 1 tài khoản (chạy tuần tự, chặn tới khi xong):
           1. chờ cửa sổ game của `name` hiện ra,
           2. gặp bảng check human -> tự nhấn giữ, bảng biến mất = qua -> xong ngay,
-          3. không gặp check: thấy đã vào game (INGAME_FRAMES lần chụp liền, chờ thêm
-             IN_GAME_WAIT giây) hoặc quá NO_CHECK_SECONDS giây -> xong,
+          3. không gặp check: thấy nền đen 'Loading World' / đã vào game (ổn định
+             INGAME_FRAMES lần chụp) hoặc quá NO_CHECK_SECONDS giây -> xong,
           4. tắt cửa sổ game đó.
         Trả về (thành công?, kết quả hiện ở cột Trạng thái, loại kết quả).
         Loại: 'pass' = dính check v2 & đã qua, 'nocheck' = không dính check,
@@ -758,26 +757,27 @@ class App:
                 if state == "error":
                     return False, f"✗ Lỗi vào game: {text}", "fail"
 
-                # Lâu rồi mà không gặp check (và không kẹt ở màn hình chính) -> sang acc tiếp.
-                if (passed is None and state != "home"
-                        and time.time() - opened >= NO_CHECK_SECONDS):
-                    return True, "✓ Không dính check v2", "nocheck"
-
-                # Vào game = không còn check / tải / màn hình chính, liên tục vài lần chụp.
-                if state == "game" and time.time() - opened >= MIN_LOAD_SECONDS:
+                # Nền đen "Loading World" hoặc đã render game = qua check / vào server.
+                # Thấy ổn định vài lần chụp (sau MIN_LOAD_SECONDS) -> xong, sang acc khác.
+                if state in ("world", "game") and time.time() - opened >= MIN_LOAD_SECONDS:
                     ingame += 1
                     if ingame >= INGAME_FRAMES:
-                        log(f"Đã vào game, chờ {IN_GAME_WAIT:g}s rồi tắt...")
-                        if stop.wait(IN_GAME_WAIT):
-                            return False, "Dừng", "stop"
                         if passed:
                             return True, "✓ Dính check v2 — đã bypass", "pass"
                         return True, "✓ Không dính check v2", "nocheck"
                 else:
                     ingame = 0
                     if state != last:
-                        log({"loading": "Đang tải game...", "home": "Đang ở màn hình chính...",
+                        log({"loading": "Đang tải...", "home": "Đang ở màn hình chính...",
+                             "world": "Nền đen, đang vào server...",
                              "game": "Đang vào game..."}.get(state, state))
+
+                # Lâu rồi mà không gặp check và vẫn chưa thấy nền đen (kẹt splash/ở home)
+                # -> coi như không dính check, sang acc tiếp (lưới an toàn).
+                if (passed is None and state in ("loading", "home")
+                        and time.time() - opened >= NO_CHECK_SECONDS):
+                    return True, "✓ Không dính check v2", "nocheck"
+
                 last = state
                 time.sleep(1.0)
             return False, "✗ Hết giờ, chưa vào được game", "fail"

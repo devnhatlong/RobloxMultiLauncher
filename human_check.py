@@ -402,14 +402,31 @@ APP_HOME_TEXTS = ["Charts", "Marketplace", "For you", "Recommended For You"]
 ERROR_TEXTS = ["Disconnected", "Error Code", "Join Error", "Teleport Failed",
                "error when communicating", "Something went wrong", "kicked",
                "Server is full", "Game is full"]
+# Màn "Loading World" nền đen: đã qua check / đang vào server (sắp vào game).
+IN_WORLD_TEXTS = ["loading world", "objects left", "objects remaining",
+                  "requesting character"]
+
+
+def is_dark_bg(img, thresh: int = 45, frac: float = 0.72) -> bool:
+    """Phần lớn khung hình là màu đen? (màn 'Loading World' nền đen của Roblox).
+    Màn hình chính của app tuy nền tối nhưng đầy thumbnail game nhiều màu nên không đạt."""
+    small = img.convert("L").resize((64, 64))
+    px = small.getdata()
+    dark = sum(1 for v in px if v < thresh)
+    return dark >= len(px) * frac
+
+
+def _in_world(lines) -> bool:
+    return any(find_text(lines, t, fuzzy=True) for t in IN_WORLD_TEXTS)
 
 
 def screen_state(hwnd) -> Tuple[str, str]:
     """Chụp + đọc 1 lần, trả về (trạng thái, chữ khớp):
     'check'   - đang hiện bảng check human,
     'error'   - hộp lỗi (Disconnected, Error Code...),
-    'loading' - đang tải / vào server, hoặc ảnh trống,
     'home'    - màn hình chính của app (chưa vào game),
+    'world'   - màn 'Loading World' nền đen = đã qua check, đang vào server,
+    'loading' - đang tải / splash sáng, hoặc ảnh trống,
     'game'    - không thuộc các loại trên = đã ở trong game."""
     img = capture_window(hwnd)
     if is_blank(img):
@@ -417,11 +434,19 @@ def screen_state(hwnd) -> Tuple[str, str]:
     lines = read_lines(img)
     if _find_hold_pos(lines) is not None or _has_human_check(lines):
         return "check", ""
-    for state, texts in (("error", ERROR_TEXTS), ("loading", LOADING_TEXTS),
-                         ("home", APP_HOME_TEXTS)):
-        for t in texts:
-            if find_text(lines, t):
-                return state, t
+    for t in ERROR_TEXTS:
+        if find_text(lines, t):
+            return "error", t
+    # Màn hình chính (app home) phải xét trước nền-đen: home cũng tối nhưng không phải vào game.
+    for t in APP_HOME_TEXTS:
+        if find_text(lines, t):
+            return "home", t
+    # Nền đen "Loading World" = đã qua check / đang vào server -> có thể sang acc khác.
+    if _in_world(lines) or is_dark_bg(img):
+        return "world", ""
+    for t in LOADING_TEXTS:
+        if find_text(lines, t):
+            return "loading", t
     return "game", ""
 
 
