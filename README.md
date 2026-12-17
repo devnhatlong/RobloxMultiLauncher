@@ -19,6 +19,18 @@ Hoặc nhấp đúp vào `run.bat` để chạy mà không hiện cửa sổ con
   `cookie`, `user:cookie`, `user:pass:cookie`. App kiểm tra từng cookie, lấy username,
   rồi lưu vào `cookies.txt`. Nếu thêm trùng tài khoản thì cookie mới sẽ thay cookie cũ.
 - **Xóa**: xóa các tài khoản đang được chọn.
+- **Auto check v2**: bật cờ này, chọn tài khoản và nhập Place ID, rồi bấm Mở Roblox. App sẽ:
+  1. Mở từng tài khoản vào thẳng game có Place ID đó.
+  2. Tìm cửa sổ game của từng tài khoản rồi theo dõi cửa sổ đó khoảng 90 giây (đổi bằng `AUTO_WATCH`).
+  3. Nếu hiện bảng check human có nút **"Press and hold"** hoặc **"Nhấn và giữ"**, app tự đưa
+     cửa sổ lên trước và nhấn giữ chuột thật 10 giây, thử tối đa 8 lần. Phần này lấy từ hàm
+     `wait_human_check` trong `D:\Project\Roblox\ocr_click.py`, được viết lại trong `human_check.py`.
+  4. Kết quả hiện ở cột Trạng thái: `Vào game, không có check ✓`, `Đã qua check ✓` hoặc
+     `Check chưa qua ✗ (nhấn giữ thủ công)`.
+  - Tính năng này cần cài thêm: `pip install -r requirements.txt` (pillow, winocr).
+    Các tính năng khác vẫn chạy được khi chưa cài.
+  - Vì nhấn giữ bằng chuột thật, nếu nhiều cửa sổ cùng bị check thì app xử lý lần lượt từng cửa sổ.
+    Trong lúc đó không động vào chuột.
 - **Place ID**: để trống thì mở màn hình chính của app. Có số thì vào thẳng game đó. Chỉ có tác dụng khi đăng nhập bằng cookie.
 - **Multi Roblox**: khi bật, app giữ `ROBLOX_singletonMutex` để nhiều client chạy được cùng lúc.
   Cần bật trước khi mở cửa sổ Roblox đầu tiên. Nếu Roblox đang chạy, app sẽ hỏi có đóng nó trước không.

@@ -1,0 +1,3 @@
+# Chỉ cần cho "Auto check v2" (nhận diện + tự nhấn giữ bảng check human)
+pillow
+winocr
