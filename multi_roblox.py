@@ -432,16 +432,21 @@ class App:
         ttk.Label(t_auto, text="Delay (giây):").grid(row=1, column=0, sticky="w", pady=(6, 0))
         ttk.Spinbox(t_auto, from_=0, to=60, width=6, textvariable=self.delay_var).grid(
             row=1, column=1, sticky="w", pady=(6, 0))
+        # Cờ: chạy qua HẾT acc trong danh sách (không cần chọn), lần lượt từng acc.
+        self.auto_all_var = tk.BooleanVar(value=self.settings.get("AutoAll", "1") == "1")
+        ttk.Checkbutton(t_auto, text="Chạy hết acc", variable=self.auto_all_var,
+                        command=self._on_auto_all).grid(
+            row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
         self.auto_hint = ttk.Label(t_auto, foreground=C_MUTED, wraplength=190, justify="left")
-        self.auto_hint.grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        self.auto_hint.grid(row=3, column=0, columnspan=2, sticky="w", pady=(2, 0))
         ttk.Label(t_auto, foreground=C_MUTED, wraplength=190, justify="left", text=(
             "Lần lượt từng acc: mở → qua check (hoặc vào game) → tắt → acc kế tiếp."
             if hc is not None else
             f"Cần cài: pip install pillow winocr\n({HC_ERROR})")).grid(
-            row=3, column=0, columnspan=2, sticky="w", pady=(4, 0))
+            row=4, column=0, columnspan=2, sticky="w", pady=(4, 0))
         self.auto_btn = ttk.Button(t_auto, text="▶ Bắt đầu Auto check",
                                    command=lambda: self._play(auto=True))
-        self.auto_btn.grid(row=4, column=0, columnspan=2, sticky="we", pady=(14, 0), ipady=4)
+        self.auto_btn.grid(row=5, column=0, columnspan=2, sticky="we", pady=(14, 0), ipady=4)
 
         # --- Tab 2: Mở nhiều cửa sổ ---
         t_multi = ttk.Frame(self.tabs, padding=10)
@@ -507,6 +512,7 @@ class App:
 
     def _save(self) -> None:
         self.settings["Multiple"] = "1" if self.multi_var.get() else "0"
+        self.settings["AutoAll"] = "1" if self.auto_all_var.get() else "0"
         self.settings.pop("AutoCheck", None)  # bản cũ dùng checkbox, giờ là tab
         try:
             self.settings["Tab"] = str(self.tabs.index(self.tabs.select()))
@@ -575,8 +581,16 @@ class App:
                 messagebox.showerror(APP_TITLE, "Auto check v2 cần cài thêm thư viện:\n\n"
                                      f"pip install pillow winocr\n\n({HC_ERROR})")
                 return
-            if not selected or not place_id:
-                messagebox.showwarning(APP_TITLE, "Auto check v2: chọn tài khoản và nhập Place ID.")
+            # Bật "Chạy hết acc" -> chạy toàn bộ danh sách; tắt -> chỉ acc đang chọn.
+            if self.auto_all_var.get():
+                selected = list(self.tree.get_children())
+            if not place_id:
+                messagebox.showwarning(APP_TITLE, "Auto check v2: nhập Place ID.")
+                return
+            if not selected:
+                messagebox.showwarning(
+                    APP_TITLE, "Auto check v2: chưa có acc nào.\n\n"
+                    "Bật 'Chạy hết acc', hoặc chọn acc trong danh sách bên trái.")
                 return
         if selected:
             jobs = [(name, self.cookies[name]) for name in selected]  # mỗi acc 1 cửa sổ
@@ -807,11 +821,19 @@ class App:
         self._update_count_state()
         self._save()
 
+    def _on_auto_all(self) -> None:
+        self._save()
+        self._update_count_state()
+
     def _update_count_state(self) -> None:
         """Chọn tài khoản -> mỗi acc 1 cửa sổ, ô Số cửa sổ không dùng."""
         k = len(self.tree.selection())
-        self.auto_hint.config(text=f"→ {k} acc đã chọn" if k else
-                              "→ chưa chọn acc nào (chọn ở danh sách bên trái)")
+        if self.auto_all_var.get():
+            total = len(self.tree.get_children())
+            self.auto_hint.config(text=f"→ chạy hết {total} acc trong danh sách")
+        else:
+            self.auto_hint.config(text=f"→ {k} acc đã chọn" if k else
+                                  "→ chưa chọn acc nào (chọn ở danh sách bên trái)")
         if k:
             self.count_spin.state(["disabled"])
             self.count_hint.config(text=f"→ {k} acc đã chọn (1 cửa sổ/acc)")
