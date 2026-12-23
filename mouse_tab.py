@@ -1,11 +1,12 @@
 """Tab "AU_REG": nút Play mở đủ số cửa sổ Roblox không đăng nhập rồi tự bấm chuột.
-Mỗi cửa sổ có chữ cần bấm + nhịp bấm riêng.
+Mỗi cửa sổ có chữ cần bấm + nhịp bấm riêng, hoặc chạy kịch bản REG tự động tới bước
+nhập xong mật khẩu và bấm "Create Account#-1".
 
 App chụp cửa sổ, OCR tìm chữ rồi bấm chuột thật vào đó. Roblox bỏ qua click gửi ngầm
 (PostMessage) nên phải dùng chuột thật.
 
 Mỗi cửa sổ có 1 luồng riêng: tự chụp, tự chờ chữ hiện ra, tự tính nhịp. Cửa sổ load chậm hay
-bị treo không làm chậm cửa sổ khác. Chỉ lúc bấm mới xếp hàng, vì Windows có 1 con trỏ.
+bị treo không làm chậm cửa sổ khác. Chỉ lúc bấm/gõ/lăn chuột mới xếp hàng, vì Windows có 1 con trỏ.
 
   F8  = lấy chữ dưới con trỏ, lưu cho cửa sổ đó
   F10 = Play / dừng
@@ -14,13 +15,16 @@ from __future__ import annotations
 
 import ctypes
 import json
+import os
 import re
+import sys
 import threading
 import time
 import tkinter as tk
 from ctypes import wintypes
 from difflib import SequenceMatcher
 from tkinter import ttk
+from typing import Callable
 
 from cursor_overlay import CursorOverlay
 
@@ -38,6 +42,25 @@ RETRY_SECONDS = 1.0    # chưa thấy chữ (đang load) thì bao lâu xem lại
 BLOCKED_SECONDS = 3.0  # bị che / không lên trước được thì chờ lâu hơn, khỏi giành cửa sổ liên tục
 STALE_SECONDS = 0.7    # xếp hàng lâu hơn mức này thì tìm lại chữ trước khi bấm
 
+# --- Cấu hình kịch bản REG (dừng ngay sau khi bấm Create Account#-1) ---
+REG_NAMES_LOCK = threading.Lock()
+REG_PASSWORD = "123456kl"
+REG_BIRTH_FROM = 2020
+REG_BIRTH_TO = 2012
+REG_BASE_DIR = (
+    os.path.dirname(sys.executable)
+    if getattr(sys, "frozen", False)
+    else os.path.dirname(os.path.abspath(__file__))
+)
+REG_NAMES_FILE = os.path.join(REG_BASE_DIR, "names.txt")
+REG_USERNAME_ERRORS = (
+    "there are errors with the username",
+    "this username is already in use",
+    "username not appropriate",
+    "username is already in use",
+    "must be set first",
+)
+
 _u32 = ctypes.WinDLL("user32", use_last_error=True)
 _u32.GetAsyncKeyState.argtypes = [ctypes.c_int]
 _u32.GetAsyncKeyState.restype = ctypes.c_short
@@ -53,11 +76,141 @@ _u32.IsIconic.argtypes = [wintypes.HWND]
 _u32.IsHungAppWindow.argtypes = [wintypes.HWND]
 _u32.SetForegroundWindow.argtypes = [wintypes.HWND]
 _u32.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
-_u32.SendMessageTimeoutW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
-                                     wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t)]
+_u32.SendMessageTimeoutW.argtypes = [
+    wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+    wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t),
+]
+_u32.SendInput.argtypes = [wintypes.UINT, ctypes.c_void_p, ctypes.c_int]
 
 # 1 từ: (chữ, x0, y0, x1, y1). 1 cụm = các từ sát nhau trên cùng dòng (1 nút / 1 nhãn).
 Word = tuple[str, float, float, float, float]
+
+
+# ---------------------------------------------------------------- SendInput helpers
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.c_long), ("dy", ctypes.c_long),
+        ("mouseData", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD), ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _INPUT(ctypes.Structure):
+    class _U(ctypes.Union):
+        _fields_ = [
+            ("mi", _MOUSEINPUT),
+            ("ki", _KEYBDINPUT),
+            ("_pad", ctypes.c_byte * 32),
+        ]
+
+    _anonymous_ = ("u",)
+    _fields_ = [("type", wintypes.DWORD), ("u", _U)]
+
+
+_MOUSEEVENTF_WHEEL = 0x0800
+_WHEEL_DELTA = 120
+_KEYEVENTF_EXTENDEDKEY = 0x1
+_KEYEVENTF_KEYUP = 0x2
+_KEYEVENTF_UNICODE = 0x4
+_KEYEVENTF_SCANCODE = 0x8
+_VK_CONTROL, _VK_A, _VK_BACK, _VK_END, _VK_DELETE = 0x11, 0x41, 0x08, 0x23, 0x2E
+_EXTENDED_VKS = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E}
+
+
+def _reg_send_wheel(notches: int) -> None:
+    """Lăn chuột thật tại vị trí hiện tại. >0: lên, <0: xuống."""
+    inp = _INPUT(type=0)
+    inp.mi.dwFlags = _MOUSEEVENTF_WHEEL
+    inp.mi.mouseData = (notches * _WHEEL_DELTA) & 0xFFFFFFFF
+    _u32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(inp))
+
+
+def _reg_send_key(vk: int = 0, scan: int = 0, flags: int = 0) -> None:
+    """Gửi phím kèm scan code để Roblox nhận các phím điều hướng/xoá."""
+    if vk and not scan and not (flags & _KEYEVENTF_UNICODE):
+        scan = _u32.MapVirtualKeyW(vk, 0)
+        flags |= _KEYEVENTF_SCANCODE
+        if vk in _EXTENDED_VKS:
+            flags |= _KEYEVENTF_EXTENDEDKEY
+    inp = _INPUT(type=1)
+    inp.ki.wVk, inp.ki.wScan, inp.ki.dwFlags = vk, scan, flags
+    _u32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(inp))
+
+
+def _reg_tap(vk: int) -> None:
+    _reg_send_key(vk)
+    _reg_send_key(vk, flags=_KEYEVENTF_KEYUP)
+
+
+def _reg_clear_field(count: int = 40, stop: threading.Event | None = None) -> None:
+    _reg_send_key(_VK_CONTROL)
+    _reg_send_key(_VK_A)
+    _reg_send_key(_VK_A, flags=_KEYEVENTF_KEYUP)
+    _reg_send_key(_VK_CONTROL, flags=_KEYEVENTF_KEYUP)
+    _reg_tap(_VK_END)
+    for _ in range(count):
+        if stop is not None and stop.is_set():
+            return
+        _reg_tap(_VK_BACK)
+        _reg_tap(_VK_DELETE)
+        time.sleep(0.004)
+    time.sleep(0.05)
+
+
+def _reg_type_text(text: str, delay: float = 0.02, stop: threading.Event | None = None) -> None:
+    for ch in text:
+        if stop is not None and stop.is_set():
+            return
+        _reg_send_key(scan=ord(ch), flags=_KEYEVENTF_UNICODE)
+        _reg_send_key(scan=ord(ch), flags=_KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP)
+        time.sleep(delay)
+
+
+# ---------------------------------------------------------------- quản lý file tên (thread-safe)
+def _reg_paths(names_path: str) -> tuple[str, str]:
+    root, ext = os.path.splitext(names_path)
+    return f"{root}_used{ext}", f"{root}_taken{ext}"
+
+
+def _read_lines_set(path: str) -> set[str]:
+    if not os.path.exists(path):
+        return set()
+    with open(path, encoding="utf-8") as f:
+        return {line.strip().lower() for line in f if line.strip()}
+
+
+def _reg_claim_name(names_path: str) -> str | None:
+    """Lấy và xoá 1 tên chưa dùng khỏi names.txt dưới Lock để các cửa sổ không trùng tên."""
+    with REG_NAMES_LOCK:
+        if not os.path.exists(names_path):
+            return None
+        used_path, taken_path = _reg_paths(names_path)
+        blocked = _read_lines_set(used_path) | _read_lines_set(taken_path)
+        with open(names_path, encoding="utf-8") as f:
+            lines = [line.strip() for line in f if line.strip()]
+        for name in lines:
+            if name.lower() not in blocked:
+                remain = [n for n in lines if n.lower() != name.lower()]
+                with open(names_path, "w", encoding="utf-8") as wf:
+                    wf.write("".join(n + "\n" for n in remain))
+                return name
+        return None
+
+
+def _reg_record_name(names_path: str, name: str, taken: bool) -> None:
+    used_path, taken_path = _reg_paths(names_path)
+    target = taken_path if taken else used_path
+    with REG_NAMES_LOCK:
+        with open(target, "a", encoding="utf-8") as f:
+            f.write(name + "\n")
 
 
 # ---------------------------------------------------------------- OCR theo cụm từ
@@ -87,8 +240,10 @@ def read_groups(img) -> list[list[Word]]:
         words = []
         for wd in line["words"]:
             r = wd["bounding_rect"]
-            words.append((wd["text"], r["x"] / scale, r["y"] / scale,
-                          (r["x"] + r["width"]) / scale, (r["y"] + r["height"]) / scale))
+            words.append((
+                wd["text"], r["x"] / scale, r["y"] / scale,
+                (r["x"] + r["width"]) / scale, (r["y"] + r["height"]) / scale,
+            ))
         groups += split_groups(words)
     return groups
 
@@ -98,14 +253,14 @@ def group_text(group: list[Word]) -> str:
 
 
 def _box(words: list[Word]) -> tuple[float, float, float, float]:
-    return (min(w[1] for w in words), min(w[2] for w in words),
-            max(w[3] for w in words), max(w[4] for w in words))
+    return (
+        min(w[1] for w in words), min(w[2] for w in words),
+        max(w[3] for w in words), max(w[4] for w in words),
+    )
 
 
 def _similar(s: str, t: str) -> float:
-    """Độ giống của 2 chữ đã _norm, 0 = coi là chữ khác. OCR hay sai 1-2 ký tự nên cho gần
-    đúng, nhưng khác số ("Buy 100"/"Buy 500") hay thêm bớt từ 2 ký tự ở đầu/cuối
-    ("Equip"/"Unequip") là nút khác."""
+    """Độ giống của 2 chữ đã _norm, 0 = coi là chữ khác."""
     if re.sub(r"\D", "", s) != re.sub(r"\D", "", t):
         return 0.0
     if (s in t or t in s) and abs(len(s) - len(t)) >= 2:
@@ -116,9 +271,7 @@ def _similar(s: str, t: str) -> float:
 
 def find_target(groups: list[list[Word]], target: str, size: tuple[int, int],
                 hint: list[float] | None = None) -> tuple[int, int] | None:
-    """Tâm của chữ `target`, hoặc None. Ưu tiên: đúng nguyên cụm > nằm trong cụm > gần đúng.
-    Có nhiều chỗ giống nhau thì lấy chỗ gần `hint` (vị trí tỉ lệ lúc F8) nhất, không có hint
-    thì lấy chỗ trên cùng."""
+    """Tâm của chữ `target`, hoặc None."""
     t = hc._norm(target)
     if not t:
         return None
@@ -150,9 +303,7 @@ def find_target(groups: list[list[Word]], target: str, size: tuple[int, int],
 
 def text_at(groups: list[list[Word]], x: float, y: float,
             width: int) -> tuple[str, float, float] | None:
-    """Cụm chữ dưới (hoặc sát) điểm (x, y): (chữ, tâm x, tâm y). Con trỏ thường nằm trên
-    nút chứ không đúng vào chữ: cho lệch nhiều theo chiều ngang (nút rộng hơn chữ, tối đa
-    40% bề rộng cửa sổ `width`), ít theo chiều dọc."""
+    """Cụm chữ dưới (hoặc sát) điểm (x, y): (chữ, tâm x, tâm y)."""
     best = None
     for g in groups:
         text = group_text(g).strip()
@@ -170,10 +321,7 @@ def text_at(groups: list[list[Word]], x: float, y: float,
 
 # ---------------------------------------------------------------- bấm
 def responsive(hwnd: int) -> bool:
-    """Cửa sổ có đang trả lời không. Phải hỏi trước khi chụp / đổi focus vì các lệnh đó sẽ
-    kẹt theo cửa sổ treo (IsHungAppWindow phải 5s sau mới biết)."""
     out = ctypes.c_size_t()
-    # WM_NULL, SMTO_BLOCK | SMTO_ABORTIFHUNG, tối đa 0,3s
     return bool(_u32.SendMessageTimeoutW(hwnd, 0, 0, 0, 0x3, 300, ctypes.byref(out)))
 
 
@@ -185,7 +333,6 @@ def to_front(hwnd: int) -> bool:
         return False
     if not fg or responsive(fg):
         return hc.bring_to_front(hwnd)
-    # Cửa sổ đang ở trước bị treo: bring_to_front gắn vào luồng của nó sẽ kẹt.
     hc._tap_alt()
     _u32.SetForegroundWindow(hwnd)
     for _ in range(10):
@@ -196,25 +343,22 @@ def to_front(hwnd: int) -> bool:
 
 
 def _on_top_at(hwnd: int, x: int, y: int) -> tuple[bool, int, int]:
-    """(cửa sổ có đang lộ ra tại điểm client (x, y) không, tọa độ màn hình của điểm đó)."""
     pt = wintypes.POINT(x, y)
     _u32.ClientToScreen(hwnd, ctypes.byref(pt))
     return _u32.GetAncestor(_u32.WindowFromPoint(pt), 2) == hwnd, pt.x, pt.y
 
 
 def click_at(hwnd: int, x: int, y: int, stop: threading.Event, fast: bool) -> bool:
-    """Đưa cửa sổ lên trước rồi bấm tại (x, y). False = không bấm vì cửa sổ không lên
-    trước được, bị cửa sổ khác che ngay chỗ đó (tránh bấm nhầm app khác), hoặc vừa F10.
-    fast: khoảng 0,27s mỗi lần thay vì 0,7s."""
-    # (chờ sau khi đổi cửa sổ, số bước đi chuột, giây mỗi bước, chờ trước khi nhấn, giữ, nghỉ)
-    focus, steps, step, hover, hold, rest = ((0.05, 4, 0.01, 0.06, 0.06, 0.03) if fast else
-                                             (0.2, 6, 0.015, 0.15, 0.12, 0.08))
+    focus, steps, step, hover, hold, rest = (
+        (0.05, 4, 0.01, 0.06, 0.06, 0.03) if fast else
+        (0.2, 6, 0.015, 0.15, 0.12, 0.08)
+    )
     with hc.MOUSE_LOCK:
         if stop.is_set() or not to_front(hwnd):
             return False
         time.sleep(focus)
         _, sx, sy = _on_top_at(hwnd, x, y)
-        for i in range(steps, -1, -1):  # phải có chuyển động thật thì Roblox mới nhận click
+        for i in range(steps, -1, -1):
             hc._send_mouse(0, sx - i * 4, sy - i * 2)
             time.sleep(step)
         time.sleep(hover)
@@ -231,8 +375,7 @@ def click_at(hwnd: int, x: int, y: int, stop: threading.Event, fast: bool) -> bo
 
 
 class ClickQueue:
-    """Hàng đợi con trỏ chuột chung của các cửa sổ. Khi không còn ai chờ thì trả con trỏ và
-    cửa sổ đang dùng về như trước."""
+    """Hàng đợi con trỏ chuột chung của các cửa sổ."""
 
     def __init__(self) -> None:
         self._turn = threading.Lock()
@@ -264,28 +407,243 @@ class ClickQueue:
             self._turn.release()
 
 
+# ---------------------------------------------------------------- kịch bản REG (tới Create Account#-1)
+def _reg_parse_target(raw: str) -> tuple[str, int | None]:
+    m = re.fullmatch(r"(.*?)\s*#(-?\d+)", raw.strip())
+    if m and int(m.group(2)) != 0:
+        return m.group(1), int(m.group(2))
+    return raw, None
+
+
+def _reg_find_box(groups: list[list[Word]], target: str, index: int | None = None):
+    exact_only = target.startswith("=")
+    t = hc._norm(target.lstrip("="))
+    if not t:
+        return None
+    exact, partial = [], []
+    for g in groups:
+        nt = hc._norm(group_text(g))
+        if not nt:
+            continue
+        b = _box(g)
+        if nt == t:
+            exact.append(b)
+        elif not exact_only and t in nt:
+            partial.append(b)
+    for pool in (exact, partial):
+        if not pool:
+            continue
+        pool = sorted(set(pool), key=lambda b: (b[1], b[0]))
+        if index is None:
+            return pool[0]
+        if index > 0 and len(pool) >= index:
+            return pool[index - 1]
+        if index < 0 and len(pool) >= -index:
+            return pool[index]
+    return None
+
+
+def _reg_wait_box(hwnd: int, raw_target: str, stop: threading.Event,
+                  set_status: Callable[[str, str], None], timeout: float = 30.0):
+    target, idx = _reg_parse_target(raw_target)
+    deadline = time.monotonic() + timeout
+    while not stop.is_set() and time.monotonic() < deadline:
+        if not responsive(hwnd):
+            set_status("Đang treo, chờ...", "err")
+            stop.wait(0.8)
+            continue
+        if _u32.IsIconic(hwnd):
+            _u32.ShowWindowAsync(hwnd, 4)
+            set_status("Đang hiện lại cửa sổ...", "run")
+            stop.wait(0.8)
+            continue
+        img = hc.capture_window(hwnd)
+        box = _reg_find_box(read_groups(img), target, idx)
+        if box:
+            x0, y0, x1, y1 = box
+            return img, (round((x0 + x1) / 2), round((y0 + y1) / 2)), box
+        stop.wait(0.4)
+    return None, None, None
+
+
+def _reg_clear_and_type(hwnd: int, x: int, y: int, value: str,
+                        stop: threading.Event, fast: bool) -> bool:
+    if not click_at(hwnd, x, y, stop, fast):
+        return False
+    with hc.MOUSE_LOCK:
+        if stop.is_set() or _u32.GetForegroundWindow() != hwnd:
+            return False
+        _reg_clear_field(stop=stop)
+        _reg_type_text(value, stop=stop)
+    return True
+
+
+def _reg_select_year(hwnd: int, anchor: str, goal: int, clicks: ClickQueue,
+                     stop: threading.Event, fast: bool,
+                     set_status: Callable[[str, str], None]) -> bool:
+    img, pos, _ = _reg_wait_box(hwnd, anchor, stop, set_status, timeout=30.0)
+    if not pos:
+        return False
+    yx, yy = pos
+
+    def read_cur(image) -> int | None:
+        cands = []
+        for g in read_groups(image):
+            txt = group_text(g).strip()
+            if re.fullmatch(r"(?:19|20)\d{2}", txt):
+                x0, y0, x1, y1 = _box(g)
+                cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+                if abs(cx - yx) <= 90 and abs(cy - yy) <= 30:
+                    cands.append((abs(cy - yy), int(txt)))
+        return min(cands)[1] if cands else None
+
+    cur = read_cur(img)
+    if cur is None:
+        return False
+    if cur == goal:
+        return True
+
+    direction = 1
+    no_change = 0
+    for _ in range(60):
+        if stop.is_set():
+            return False
+        prev = cur
+        with clicks:
+            if stop.is_set() or not to_front(hwnd):
+                return False
+            _, sx, sy = _on_top_at(hwnd, yx, yy)
+            hc._send_mouse(0, sx, sy)
+            time.sleep(0.06 if fast else 0.12)
+            _reg_send_wheel(direction)
+        stop.wait(0.4)
+        cur = read_cur(hc.capture_window(hwnd))
+        if cur is None:
+            return False
+        if cur == goal:
+            return True
+        if cur == prev:
+            no_change += 1
+            if no_change >= 2:
+                return False
+            direction = -direction
+            continue
+        no_change = 0
+        if abs(cur - goal) >= abs(prev - goal):
+            direction = -direction
+    return False
+
+
+def run_reg_until_create(hwnd: int, clicks: ClickQueue, stop: threading.Event, fast: bool,
+                         set_status: Callable[[str, str], None],
+                         set_spot: Callable[[tuple[int, int] | None], None],
+                         names_path: str = REG_NAMES_FILE,
+                         password: str = REG_PASSWORD,
+                         birth_from: int = REG_BIRTH_FROM,
+                         birth_to: int = REG_BIRTH_TO) -> bool:
+    """Chạy kịch bản REG từ Create Account -> Date -> chọn năm -> Confirm Birthday ->
+    nhập tên -> nhập mật khẩu -> bấm Create Account#-1 rồi dừng."""
+
+    def click_step(label: str, target: str, timeout: float = 30.0) -> bool:
+        set_status(f"REG: tìm '{label}'...", "run")
+        _, pos, _ = _reg_wait_box(hwnd, target, stop, set_status, timeout=timeout)
+        if not pos:
+            set_spot(None)
+            set_status(f"REG thiếu '{label}'", "err")
+            return False
+        set_spot(pos)
+        with clicks:
+            if not click_at(hwnd, *pos, stop, fast):
+                set_status(f"REG bị che khi bấm '{label}'", "err")
+                return False
+        return True
+
+    if not click_step("Create Account", "Create Account"):
+        return False
+    if not click_step("Date", "Date"):
+        return False
+
+    set_status(f"REG: chọn năm {birth_to}...", "run")
+    if not _reg_select_year(hwnd, str(birth_from), birth_to, clicks, stop, fast, set_status):
+        set_status("REG lỗi chọn năm sinh", "err")
+        return False
+
+    if not click_step("Confirm Birthday", "Confirm Birthday"):
+        return False
+
+    claimed_name: str | None = None
+    while not stop.is_set():
+        name = _reg_claim_name(names_path)
+        if not name:
+            set_status("REG hết tên trong names.txt", "err")
+            return False
+        set_status(f"REG: gõ tên '{name}'...", "run")
+        _, pos, _ = _reg_wait_box(hwnd, "Don't use your real name", stop, set_status, timeout=30.0)
+        if not pos:
+            _reg_record_name(names_path, name, taken=False)
+            set_spot(None)
+            set_status("REG không thấy ô tên", "err")
+            return False
+        set_spot(pos)
+        with clicks:
+            ok_type = _reg_clear_and_type(hwnd, *pos, name, stop, fast)
+        if not ok_type:
+            set_status("REG lỗi gõ tên", "err")
+            return False
+        stop.wait(2.5)
+        joined = " ".join(group_text(g).lower() for g in read_groups(hc.capture_window(hwnd)))
+        if any(err in joined for err in REG_USERNAME_ERRORS):
+            _reg_record_name(names_path, name, taken=True)
+            set_status(f"Tên '{name}' trùng, đổi tên...", "err")
+            continue
+        claimed_name = name
+        break
+
+    if stop.is_set() or not claimed_name:
+        return False
+
+    set_status("REG: gõ mật khẩu...", "run")
+    _, ppos, _ = _reg_wait_box(hwnd, "At least 8 characters", stop, set_status, timeout=30.0)
+    if not ppos:
+        set_spot(None)
+        set_status("REG không thấy ô mật khẩu", "err")
+        return False
+    set_spot(ppos)
+    with clicks:
+        if not _reg_clear_and_type(hwnd, *ppos, password, stop, fast):
+            set_status("REG lỗi gõ mật khẩu", "err")
+            return False
+
+    if not click_step("Create Account", "Create Account#-1"):
+        return False
+    set_spot(None)
+    _reg_record_name(names_path, claimed_name, taken=False)
+    set_status(f"REG xong tới Create Account ({claimed_name})", "ok")
+    return True
+
+
 # ---------------------------------------------------------------- tab
 class MouseTab:
-    """`app` là App của multi_roblox. Cấu hình lưu theo số cửa sổ (#1, #2...) vì hwnd đổi
-    mỗi lần mở lại Roblox."""
+    """`app` là App của multi_roblox."""
 
     def __init__(self, app, left_parent: tk.Misc, tabs: ttk.Notebook, colors: dict[str, str],
                  error: str) -> None:
         self.app = app
         self.slots = self._load(app.settings.get("MouseSlots", ""))
-        self.win_slot: dict[int, int] = {}  # hwnd -> số cửa sổ
-        self.status: dict[int, tuple[str, str]] = {}  # hwnd -> (chữ, tag); luồng phụ ghi
-        self.message: str | None = None  # luồng phụ gửi cho thanh trạng thái
+        self.win_slot: dict[int, int] = {}
+        self.status: dict[int, tuple[str, str]] = {}
+        self.message: str | None = None
         self.scan_result: list[str] | None = None
-        self.reload_slot: int | None = None  # F8 vừa lưu -> nạp lại ô nhập
+        self.reload_slot: int | None = None
         self.thread: threading.Thread | None = None
         self.stop_event = threading.Event()
         self.reading = False
         self.keys_down: set[int] = set()
         self.next_refresh = 0.0
-        self.spots: dict[int, tuple[int, int]] = {}  # hwnd -> điểm bấm (client), luồng phụ ghi
-        self.cursors: dict[int, CursorOverlay] = {}  # số cửa sổ -> con trỏ màu
-        self.fast = app.settings.get("MouseFast", "1") == "1"  # luồng phụ đọc
+        self.spots: dict[int, tuple[int, int]] = {}
+        self.cursors: dict[int, CursorOverlay] = {}
+        self.fast = app.settings.get("MouseFast", "1") == "1"
+        self.reg_mode = app.settings.get("MouseRegMode", "1") == "1"
 
         # --- bên trái: danh sách cửa sổ ---
         self.left = ttk.Frame(left_parent)
@@ -294,7 +652,7 @@ class MouseTab:
         self.tree = ttk.Treeview(box, columns=("win", "text", "every", "status"),
                                  show="headings", selectmode="extended", height=12)
         for col, name, width in (("win", "Cửa sổ", 58), ("text", "Chữ cần bấm", 120),
-                                 ("every", "Nhịp", 45), ("status", "Trạng thái", 150)):
+                                 ("every", "Nhịp", 45), ("status", "Trạng thái", 170)):
             self.tree.heading(col, text=name, anchor="w")
             self.tree.column(col, width=width, anchor="w", stretch=col in ("text", "status"))
         self.tree.tag_configure("ok", foreground=colors["ok"])
@@ -345,14 +703,18 @@ class MouseTab:
         ttk.Button(row, text="Áp dụng tất cả", command=lambda: self._store(True)).grid(
             row=0, column=1, sticky="we")
         ttk.Label(t, foreground=colors["muted"], wraplength=270, justify="left", text=(
-            "Để trống chữ = không bấm cửa sổ đó. Lúc chạy, chuột bị chiếm mỗi khi bấm; "
+            "Bật 'Kịch bản REG' để tự chạy từ Create Account -> nhập pass -> bấm Create Account#-1. "
             "F10 để dừng." if hc else
             f"Cần cài: pip install pillow winocr\n({error})")).grid(
             row=6, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        opts = ttk.Frame(t)
+        opts.grid(row=7, column=0, columnspan=2, sticky="w", pady=(8, 0))
         self.fast_var = tk.BooleanVar(value=self.fast)
-        ttk.Checkbutton(t, text="Bấm nhanh", variable=self.fast_var,
-                        command=self._on_fast).grid(row=7, column=0, columnspan=2, sticky="w",
-                                                     pady=(8, 0))
+        ttk.Checkbutton(opts, text="Bấm nhanh", variable=self.fast_var,
+                        command=self._on_fast).pack(side="left")
+        self.reg_var = tk.BooleanVar(value=self.reg_mode)
+        ttk.Checkbutton(opts, text="Kịch bản REG (tới Create Account)", variable=self.reg_var,
+                        command=self._on_reg_mode).pack(side="left", padx=(10, 0))
         self.run_btn = ttk.Button(t, text=PLAY_TEXT, command=self.toggle)
         self.run_btn.grid(row=8, column=0, columnspan=2, sticky="we", pady=(12, 0), ipady=4)
         t.columnconfigure(0, weight=1)
@@ -368,9 +730,11 @@ class MouseTab:
             for k, v in json.loads(raw or "{}").items():
                 hint = v.get("hint")
                 ok = isinstance(hint, list) and len(hint) == 2
-                slots[int(k)] = {"text": str(v.get("text", "")),
-                                 "every": max(1, int(v.get("every", DEFAULT_EVERY))),
-                                 "hint": [float(hint[0]), float(hint[1])] if ok else None}
+                slots[int(k)] = {
+                    "text": str(v.get("text", "")),
+                    "every": max(1, int(v.get("every", DEFAULT_EVERY))),
+                    "hint": [float(hint[0]), float(hint[1])] if ok else None,
+                }
         except (ValueError, TypeError, AttributeError):
             pass
         return slots
@@ -379,15 +743,18 @@ class MouseTab:
         return json.dumps({str(k): v for k, v in sorted(self.slots.items())}, ensure_ascii=False)
 
     def _set_slot(self, slot: int, text: str, every: int, hint: list[float] | None) -> None:
-        # Thay cả dict (không sửa tại chỗ) vì luồng bấm đang đọc song song.
         self.slots = {**self.slots, slot: {"text": text, "every": every, "hint": hint}}
 
     def _on_fast(self) -> None:
         self.fast = self.fast_var.get()
         self.app._save()
 
+    def _on_reg_mode(self) -> None:
+        self.reg_mode = self.reg_var.get()
+        self.app.settings["MouseRegMode"] = "1" if self.reg_mode else "0"
+        self.app._save()
+
     def _draw_cursors(self) -> None:
-        """Con trỏ màu của mỗi cửa sổ, chỉ hiện lúc đang chạy và chỗ đó không bị che."""
         want: dict[int, tuple[int, int]] = {}
         if self.running and not self.stop_event.is_set():
             for hwnd, (x, y) in list(self.spots.items()):
@@ -446,7 +813,7 @@ class MouseTab:
         wins = self.app.sync_windows()
         slots = {h: s for h, s in self.win_slot.items() if h in wins}
         for h in wins:
-            if h not in slots:  # cửa sổ mới nhận số trống nhỏ nhất
+            if h not in slots:
                 slots[h] = next(n for n in range(1, len(wins) + 1) if n not in slots.values())
         self.win_slot = slots
         self.status = {h: s for h, s in self.status.items() if h in slots}
@@ -457,11 +824,12 @@ class MouseTab:
         for pos, iid in enumerate(ids):
             slot = slots[int(iid)]
             cfg = self.slots.get(slot, {})
-            text = cfg.get("text", "")
+            text = "REG Flow" if self.reg_mode else cfg.get("text", "")
+            every_txt = "1 lần" if self.reg_mode else (f"{cfg['every']}s" if text else "")
             note, tag = self.status.get(int(iid), ("", ""))
             if self.running and text and _u32.IsHungAppWindow(int(iid)):
-                note, tag = "Đang treo, chờ...", "err"  # luồng của nó có thể đang kẹt
-            values = (f"#{slot}", text or "—", f"{cfg['every']}s" if text else "", note)
+                note, tag = "Đang treo, chờ...", "err"
+            values = (f"#{slot}", text or "—", every_txt, note)
             if self.tree.exists(iid):
                 self.tree.item(iid, values=values, tags=(tag,))
                 if self.tree.index(iid) != pos:
@@ -585,7 +953,7 @@ class MouseTab:
             self.run_btn.state(["disabled"])
             self.app.status_var.set("Đang dừng chuột...")
             return
-        if self.app.blank_running:  # đang mở cửa sổ -> dừng, không mở tiếp
+        if self.app.blank_running:
             self.app.run_stop.set()
             self.run_btn.state(["disabled"])
             self.app.status_var.set("Đang dừng mở cửa sổ...")
@@ -593,60 +961,89 @@ class MouseTab:
         if self.app.busy:
             self.app.status_var.set("Đang mở Roblox / Auto check, chờ xong rồi bấm Play.")
             return
-        self.app._play(auto=False, blank=True)  # mở đủ cửa sổ xong sẽ gọi start()
+        self.app._play(auto=False, blank=True)
 
     def start(self) -> None:
-        """Chạy chuột trên các cửa sổ đang mở."""
         if self.running:
             return
         if hc is None:
             self.app.status_var.set("Đã mở cửa sổ. Muốn tự bấm: pip install pillow winocr")
             return
         self._refresh()
-
-        def ready() -> bool:
-            return any(self.slots.get(s, {}).get("text") for s in self.win_slot.values())
-        if not ready() and self.text_var.get().strip():
-            self._store(True)  # mới nhập chữ mà chưa bấm lưu -> dùng cho tất cả
+        if not self.reg_mode:
+            def ready() -> bool:
+                return any(self.slots.get(s, {}).get("text") for s in self.win_slot.values())
+            if not ready() and self.text_var.get().strip():
+                self._store(True)
+                if not ready():
+                    return
             if not ready():
-                return  # _store đã báo lỗi
-        if not ready():
-            self.app.status_var.set("Cửa sổ đã mở, chưa có chữ cần bấm. Dùng F8 hoặc nhập chữ rồi Play lại.")
-            return
+                self.app.status_var.set("Cửa sổ đã mở, chưa có chữ cần bấm. Dùng F8 hoặc nhập chữ rồi Play lại.")
+                return
         self.status, self.spots = {}, {}
         self.stop_event = threading.Event()
         self.thread = threading.Thread(target=self._run, args=(self.stop_event,), daemon=True)
         self.thread.start()
         self.run_btn.config(text="⏹ Dừng (F10)")
-        self.app.status_var.set("Chuột đang chạy. F10 để dừng.")
+        self.app.status_var.set(
+            "Đang chạy kịch bản REG (tới Create Account#-1). F10 để dừng."
+            if self.reg_mode else "Chuột đang chạy. F10 để dừng."
+        )
 
     def stop(self) -> None:
         self.stop_event.set()
 
     def _run(self, stop: threading.Event) -> None:
-        """Luồng quản lý: mỗi cửa sổ 1 luồng riêng, cửa sổ mở thêm lúc đang chạy cũng được nhận."""
         workers: dict[int, threading.Thread] = {}
         count: dict[int, int] = {}
+        done_reg: set[int] = set()
         clicks = ClickQueue()
         try:
             while not stop.is_set():
                 for hwnd in list(self.win_slot):
+                    if self.reg_mode and hwnd in done_reg:
+                        continue
                     if hwnd not in workers or not workers[hwnd].is_alive():
                         workers[hwnd] = threading.Thread(
-                            target=self._window_loop, args=(hwnd, stop, clicks, count), daemon=True)
+                            target=self._window_loop,
+                            args=(hwnd, stop, clicks, count, done_reg),
+                            daemon=True,
+                        )
                         workers[hwnd].start()
                 stop.wait(0.5)
         finally:
-            end = time.monotonic() + 2  # cửa sổ treo có thể giữ luồng của nó, không chờ mãi
+            end = time.monotonic() + 2
             for t in workers.values():
                 t.join(max(0.0, end - time.monotonic()))
-            self.message = f"Đã dừng chuột ({sum(count.values())} lần bấm)."
+            self.message = (
+                f"Đã dừng kịch bản REG ({len(done_reg)} cửa sổ hoàn tất tới Create Account)."
+                if self.reg_mode else f"Đã dừng chuột ({sum(count.values())} lần bấm)."
+            )
 
     def _window_loop(self, hwnd: int, stop: threading.Event, clicks: ClickQueue,
-                     count: dict[int, int]) -> None:
-        """Vòng lặp của riêng 1 cửa sổ. Nhịp tính từ lần bấm gần nhất; chưa thấy chữ thì chờ và
-        xem lại liên tục, hiện ra là bấm."""
-        clicked = ("", 0.0)  # (chữ, lúc bấm gần nhất)
+                     count: dict[int, int], done_reg: set[int]) -> None:
+        if self.reg_mode:
+            def set_status(msg: str, tag: str) -> None:
+                self.status[hwnd] = (msg, tag)
+
+            def set_spot(pos: tuple[int, int] | None) -> None:
+                if pos is None:
+                    self.spots.pop(hwnd, None)
+                else:
+                    self.spots[hwnd] = pos
+
+            try:
+                ok = run_reg_until_create(
+                    hwnd=hwnd, clicks=clicks, stop=stop, fast=self.fast,
+                    set_status=set_status, set_spot=set_spot,
+                )
+                if ok:
+                    done_reg.add(hwnd)
+            except Exception as ex:  # noqa: BLE001
+                self.status[hwnd] = (f"REG lỗi: {ex}", "err")
+            return
+
+        clicked = ("", 0.0)
         retry_at = 0.0
         while not stop.wait(0.1):
             slot = self.win_slot.get(hwnd)
@@ -663,8 +1060,7 @@ class MouseTab:
                     self.status[hwnd] = ("Đang treo, chờ...", "err")
                     continue
                 if _u32.IsIconic(hwnd):
-                    # Thu nhỏ thì không chụp được: hiện lại (không giành focus), vòng sau tìm chữ.
-                    _u32.ShowWindowAsync(hwnd, 4)  # SW_SHOWNOACTIVATE
+                    _u32.ShowWindowAsync(hwnd, 4)
                     self.status[hwnd] = ("Đang hiện lại cửa sổ...", "run")
                     continue
                 pos = self._locate(hwnd, cfg)
@@ -677,8 +1073,6 @@ class MouseTab:
                 self.spots[hwnd] = pos
                 asked = time.monotonic()
                 with clicks:
-                    # Trong lúc xếp hàng màn hình có thể đã đổi, hoặc cửa sổ vừa treo: không
-                    # được giữ con trỏ để chờ nó vì các cửa sổ khác đang đợi.
                     if stop.is_set():
                         return
                     if not responsive(hwnd) or _u32.IsIconic(hwnd):

@@ -9,7 +9,8 @@
       "WebFetch(domain:www.mousemux.com)",
       "Bash(python -m py_compile two_mice_test.py)",
       "Bash(git check-ignore *)",
-      "Bash(python - \"C:/Users/PV01/AppData/Local/Temp/claude/347a3fbbe26d9c2e/ece2c1a0-d6c9-491d-a379-df44d53a8549/tasks/wzizd6ps2.output\")"
+      "Bash(python - \"C:/Users/PV01/AppData/Local/Temp/claude/347a3fbbe26d9c2e/ece2c1a0-d6c9-491d-a379-df44d53a8549/tasks/wzizd6ps2.output\")",
+      "Read(//d/Project/Roblox/**)"
     ]
   }
 }
