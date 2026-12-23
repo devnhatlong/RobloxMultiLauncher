@@ -1,7 +1,10 @@
 """Tab "Chuột": mỗi cửa sổ Roblox có chữ cần bấm + nhịp bấm riêng.
 
 App chụp cửa sổ, OCR tìm chữ rồi bấm chuột thật vào đó. Roblox bỏ qua click gửi ngầm
-(PostMessage) nên chuột phải đi lần lượt từng cửa sổ; bấm xong mỗi vòng thì trả lại chỗ cũ.
+(PostMessage) nên phải dùng chuột thật.
+
+Mỗi cửa sổ có 1 luồng riêng: tự chụp, tự chờ chữ hiện ra, tự tính nhịp. Cửa sổ load chậm hay
+bị treo không làm chậm cửa sổ khác. Chỉ lúc bấm mới xếp hàng, vì Windows có 1 con trỏ.
 
   F8  = lấy chữ dưới con trỏ, lưu cho cửa sổ đó
   F10 = chạy / dừng
@@ -18,6 +21,8 @@ from ctypes import wintypes
 from difflib import SequenceMatcher
 from tkinter import ttk
 
+from cursor_overlay import CursorOverlay
+
 try:
     import human_check as hc
 except Exception:  # noqa: BLE001  (thiếu pillow -> tab bị khóa)
@@ -27,6 +32,9 @@ VK_F8, VK_F10 = 0x77, 0x79
 POLL_MS = 40
 REFRESH_SECONDS = 1.0
 DEFAULT_EVERY = 5
+RETRY_SECONDS = 1.0    # chưa thấy chữ (đang load) thì bao lâu xem lại
+BLOCKED_SECONDS = 3.0  # bị che / không lên trước được thì chờ lâu hơn, khỏi giành cửa sổ liên tục
+STALE_SECONDS = 0.7    # xếp hàng lâu hơn mức này thì tìm lại chữ trước khi bấm
 
 _u32 = ctypes.WinDLL("user32", use_last_error=True)
 _u32.GetAsyncKeyState.argtypes = [ctypes.c_int]
@@ -37,8 +45,13 @@ _u32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
 _u32.GetAncestor.restype = wintypes.HWND
 _u32.GetForegroundWindow.restype = wintypes.HWND
 _u32.ScreenToClient.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+_u32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
 _u32.IsWindow.argtypes = [wintypes.HWND]
 _u32.IsIconic.argtypes = [wintypes.HWND]
+_u32.IsHungAppWindow.argtypes = [wintypes.HWND]
+_u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+_u32.SendMessageTimeoutW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+                                     wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t)]
 
 # 1 từ: (chữ, x0, y0, x1, y1). 1 cụm = các từ sát nhau trên cùng dòng (1 nút / 1 nhãn).
 Word = tuple[str, float, float, float, float]
@@ -152,24 +165,100 @@ def text_at(groups: list[list[Word]], x: float, y: float,
     return best[1:] if best else None
 
 
-# ---------------------------------------------------------------- bấm chuột thật
-def click_at(hwnd: int, x: int, y: int, stop: threading.Event) -> bool:
+# ---------------------------------------------------------------- bấm
+def responsive(hwnd: int) -> bool:
+    """Cửa sổ có đang trả lời không. Phải hỏi trước khi chụp / đổi focus vì các lệnh đó sẽ
+    kẹt theo cửa sổ treo (IsHungAppWindow phải 5s sau mới biết)."""
+    out = ctypes.c_size_t()
+    # WM_NULL, SMTO_BLOCK | SMTO_ABORTIFHUNG, tối đa 0,3s
+    return bool(_u32.SendMessageTimeoutW(hwnd, 0, 0, 0, 0x3, 300, ctypes.byref(out)))
+
+
+def to_front(hwnd: int) -> bool:
+    fg = _u32.GetForegroundWindow()
+    if fg == hwnd:
+        return True
+    if not responsive(hwnd):
+        return False
+    if not fg or responsive(fg):
+        return hc.bring_to_front(hwnd)
+    # Cửa sổ đang ở trước bị treo: bring_to_front gắn vào luồng của nó sẽ kẹt.
+    hc._tap_alt()
+    _u32.SetForegroundWindow(hwnd)
+    for _ in range(10):
+        if _u32.GetForegroundWindow() == hwnd:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def _on_top_at(hwnd: int, x: int, y: int) -> tuple[bool, int, int]:
+    """(cửa sổ có đang lộ ra tại điểm client (x, y) không, tọa độ màn hình của điểm đó)."""
+    pt = wintypes.POINT(x, y)
+    _u32.ClientToScreen(hwnd, ctypes.byref(pt))
+    return _u32.GetAncestor(_u32.WindowFromPoint(pt), 2) == hwnd, pt.x, pt.y
+
+
+def click_at(hwnd: int, x: int, y: int, stop: threading.Event, fast: bool) -> bool:
     """Đưa cửa sổ lên trước rồi bấm tại (x, y). False = không bấm vì cửa sổ không lên
-    trước được, bị cửa sổ khác che ngay chỗ đó (tránh bấm nhầm app khác), hoặc vừa F10."""
+    trước được, bị cửa sổ khác che ngay chỗ đó (tránh bấm nhầm app khác), hoặc vừa F10.
+    fast: khoảng 0,27s mỗi lần thay vì 0,7s."""
+    # (chờ sau khi đổi cửa sổ, số bước đi chuột, giây mỗi bước, chờ trước khi nhấn, giữ, nghỉ)
+    focus, steps, step, hover, hold, rest = ((0.05, 4, 0.01, 0.06, 0.06, 0.03) if fast else
+                                             (0.2, 6, 0.015, 0.15, 0.12, 0.08))
     with hc.MOUSE_LOCK:
-        if stop.is_set() or not hc.bring_to_front(hwnd):
+        if stop.is_set() or not to_front(hwnd):
             return False
-        sx, sy = hc._move_and_focus_hold(hwnd, (x, y))
-        top = _u32.GetAncestor(_u32.WindowFromPoint(wintypes.POINT(sx, sy)), 2)
-        if stop.is_set() or top != hwnd or _u32.GetForegroundWindow() != hwnd:
+        time.sleep(focus)
+        _, sx, sy = _on_top_at(hwnd, x, y)
+        for i in range(steps, -1, -1):  # phải có chuyển động thật thì Roblox mới nhận click
+            hc._send_mouse(0, sx - i * 4, sy - i * 2)
+            time.sleep(step)
+        time.sleep(hover)
+        if (stop.is_set() or not _on_top_at(hwnd, x, y)[0]
+                or _u32.GetForegroundWindow() != hwnd):
             return False
         hc._send_mouse(hc.MOUSEEVENTF_LEFTDOWN)
         try:
-            time.sleep(0.12)
+            time.sleep(hold)
         finally:
             hc._send_mouse(hc.MOUSEEVENTF_LEFTUP)
-        time.sleep(0.08)
+        time.sleep(rest)
         return True
+
+
+class ClickQueue:
+    """Hàng đợi con trỏ chuột chung của các cửa sổ. Khi không còn ai chờ thì trả con trỏ và
+    cửa sổ đang dùng về như trước."""
+
+    def __init__(self) -> None:
+        self._turn = threading.Lock()
+        self._count = threading.Lock()
+        self._waiting = 0
+        self._back: tuple[int, int, int | None] | None = None
+
+    def __enter__(self) -> "ClickQueue":
+        with self._count:
+            self._waiting += 1
+        self._turn.acquire()
+        if self._back is None:
+            pt = wintypes.POINT()
+            _u32.GetCursorPos(ctypes.byref(pt))
+            self._back = (pt.x, pt.y, _u32.GetForegroundWindow())
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        try:
+            with self._count:
+                self._waiting -= 1
+                idle = self._waiting == 0
+            if idle and self._back:
+                (x, y, fg), self._back = self._back, None
+                if fg and _u32.IsWindow(fg):
+                    to_front(fg)
+                _u32.SetCursorPos(x, y)
+        finally:
+            self._turn.release()
 
 
 # ---------------------------------------------------------------- tab
@@ -191,6 +280,9 @@ class MouseTab:
         self.reading = False
         self.keys_down: set[int] = set()
         self.next_refresh = 0.0
+        self.spots: dict[int, tuple[int, int]] = {}  # hwnd -> điểm bấm (client), luồng phụ ghi
+        self.cursors: dict[int, CursorOverlay] = {}  # số cửa sổ -> con trỏ màu
+        self.fast = app.settings.get("MouseFast", "1") == "1"  # luồng phụ đọc
 
         # --- bên trái: danh sách cửa sổ ---
         self.left = ttk.Frame(left_parent)
@@ -242,8 +334,12 @@ class MouseTab:
             "F10 để dừng." if hc else
             f"Cần cài: pip install pillow winocr\n({error})")).grid(
             row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        self.fast_var = tk.BooleanVar(value=self.fast)
+        ttk.Checkbutton(t, text="Bấm nhanh", variable=self.fast_var,
+                        command=self._on_fast).grid(row=5, column=0, columnspan=2, sticky="w",
+                                                     pady=(8, 0))
         self.run_btn = ttk.Button(t, text="▶ Bắt đầu (F10)", command=self.toggle)
-        self.run_btn.grid(row=5, column=0, columnspan=2, sticky="we", pady=(12, 0), ipady=4)
+        self.run_btn.grid(row=6, column=0, columnspan=2, sticky="we", pady=(12, 0), ipady=4)
         t.columnconfigure(0, weight=1)
         if hc is None:
             self.run_btn.state(["disabled"])
@@ -271,6 +367,27 @@ class MouseTab:
     def _set_slot(self, slot: int, text: str, every: int, hint: list[float] | None) -> None:
         # Thay cả dict (không sửa tại chỗ) vì luồng bấm đang đọc song song.
         self.slots = {**self.slots, slot: {"text": text, "every": every, "hint": hint}}
+
+    def _on_fast(self) -> None:
+        self.fast = self.fast_var.get()
+        self.app._save()
+
+    def _draw_cursors(self) -> None:
+        """Con trỏ màu của mỗi cửa sổ, chỉ hiện lúc đang chạy và chỗ đó không bị che."""
+        want: dict[int, tuple[int, int]] = {}
+        if self.running and not self.stop_event.is_set():
+            for hwnd, (x, y) in list(self.spots.items()):
+                slot = self.win_slot.get(hwnd)
+                if slot is None or _u32.IsIconic(hwnd):
+                    continue
+                top, sx, sy = _on_top_at(hwnd, x, y)
+                if top:
+                    want[slot] = (sx, sy)
+        for slot in want:
+            if slot not in self.cursors:
+                self.cursors[slot] = CursorOverlay(self.app.root, slot)
+        for slot, cur in self.cursors.items():
+            cur.show(want.get(slot))
 
     def _selected(self) -> list[int]:
         return [int(i) for i in self.tree.selection()]
@@ -328,6 +445,8 @@ class MouseTab:
             cfg = self.slots.get(slot, {})
             text = cfg.get("text", "")
             note, tag = self.status.get(int(iid), ("", ""))
+            if self.running and text and _u32.IsHungAppWindow(int(iid)):
+                note, tag = "Đang treo, chờ...", "err"  # luồng của nó có thể đang kẹt
             values = (f"#{slot}", text or "—", f"{cfg['every']}s" if text else "", note)
             if self.tree.exists(iid):
                 self.tree.item(iid, values=values, tags=(tag,))
@@ -339,7 +458,7 @@ class MouseTab:
     def _show_window(self, event) -> None:
         iid = self.tree.identify_row(event.y)
         if iid and hc:
-            hc.bring_to_front(int(iid))
+            to_front(int(iid))
 
     # ---- vòng lặp giao diện: phím nóng + kết quả từ luồng phụ -------------
     def _pressed(self, vk: int) -> bool:
@@ -379,6 +498,7 @@ class MouseTab:
                 self.thread = None
                 self.run_btn.config(text="▶ Bắt đầu (F10)")
                 self.run_btn.state(["!disabled"])
+            self._draw_cursors()
             if (visible or self.running) and time.monotonic() >= self.next_refresh:
                 self.next_refresh = time.monotonic() + (0.3 if self.running else REFRESH_SECONDS)
                 self._refresh()
@@ -458,7 +578,7 @@ class MouseTab:
         if not any(self.slots.get(s, {}).get("text") for s in self.win_slot.values()):
             self.app.status_var.set("Chưa cửa sổ nào có chữ cần bấm. Dùng F8 hoặc nhập rồi lưu.")
             return
-        self.status = {}
+        self.status, self.spots = {}, {}
         self.stop_event = threading.Event()
         self.thread = threading.Thread(target=self._run, args=(self.stop_event,), daemon=True)
         self.thread.start()
@@ -469,50 +589,80 @@ class MouseTab:
         self.stop_event.set()
 
     def _run(self, stop: threading.Event) -> None:
-        last: dict[int, tuple[str, float]] = {}  # hwnd -> (chữ, lúc thử gần nhất)
+        """Luồng quản lý: mỗi cửa sổ 1 luồng riêng, cửa sổ mở thêm lúc đang chạy cũng được nhận."""
+        workers: dict[int, threading.Thread] = {}
         count: dict[int, int] = {}
+        clicks = ClickQueue()
         try:
             while not stop.is_set():
-                back = None  # (con trỏ, cửa sổ đang dùng) trước vòng bấm này
-                for hwnd, slot in sorted(self.win_slot.items(), key=lambda kv: kv[1]):
-                    if stop.is_set():
-                        break
-                    cfg = self.slots.get(slot)
-                    if not cfg or not cfg["text"]:
-                        continue
-                    text, at = last.get(hwnd, ("", 0.0))
-                    if text == cfg["text"] and time.monotonic() < at + cfg["every"]:
-                        continue
-                    last[hwnd] = (cfg["text"], time.monotonic())
-                    try:
-                        if not _u32.IsWindow(hwnd):
-                            continue
-                        if _u32.IsIconic(hwnd):
-                            self.status[hwnd] = ("Đang thu nhỏ, bỏ qua", "err")
-                            continue
-                        img = hc.capture_window(hwnd)
-                        pos = find_target(read_groups(img), cfg["text"], img.size, cfg["hint"])
-                        if stop.is_set():
-                            break
-                        if pos is None:
-                            self.status[hwnd] = ("Không thấy chữ", "err")
-                            continue
-                        if back is None:
-                            pt = wintypes.POINT()
-                            _u32.GetCursorPos(ctypes.byref(pt))
-                            back = (pt.x, pt.y, _u32.GetForegroundWindow())
-                        if click_at(hwnd, *pos, stop):
-                            count[hwnd] = count.get(hwnd, 0) + 1
-                            self.status[hwnd] = (
-                                f"Bấm {count[hwnd]} lần {time.strftime('%H:%M:%S')}", "ok")
-                        elif not stop.is_set():
-                            self.status[hwnd] = ("Bị che / không lên trước được", "err")
-                    except Exception as ex:  # noqa: BLE001
-                        self.status[hwnd] = (f"Lỗi: {ex}", "err")
-                if back:
-                    if back[2] and _u32.IsWindow(back[2]):
-                        hc.bring_to_front(back[2])
-                    _u32.SetCursorPos(back[0], back[1])
-                stop.wait(0.1)
+                for hwnd in list(self.win_slot):
+                    if hwnd not in workers or not workers[hwnd].is_alive():
+                        workers[hwnd] = threading.Thread(
+                            target=self._window_loop, args=(hwnd, stop, clicks, count), daemon=True)
+                        workers[hwnd].start()
+                stop.wait(0.5)
         finally:
+            end = time.monotonic() + 2  # cửa sổ treo có thể giữ luồng của nó, không chờ mãi
+            for t in workers.values():
+                t.join(max(0.0, end - time.monotonic()))
             self.message = f"Đã dừng chuột ({sum(count.values())} lần bấm)."
+
+    def _window_loop(self, hwnd: int, stop: threading.Event, clicks: ClickQueue,
+                     count: dict[int, int]) -> None:
+        """Vòng lặp của riêng 1 cửa sổ. Nhịp tính từ lần bấm gần nhất; chưa thấy chữ thì chờ và
+        xem lại liên tục, hiện ra là bấm."""
+        clicked = ("", 0.0)  # (chữ, lúc bấm gần nhất)
+        retry_at = 0.0
+        while not stop.wait(0.1):
+            slot = self.win_slot.get(hwnd)
+            if slot is None or not _u32.IsWindow(hwnd):
+                return
+            cfg = self.slots.get(slot)
+            now = time.monotonic()
+            if (not cfg or not cfg["text"] or now < retry_at
+                    or (clicked[0] == cfg["text"] and now < clicked[1] + cfg["every"])):
+                continue
+            retry_at = now + RETRY_SECONDS
+            try:
+                if _u32.IsIconic(hwnd):
+                    self.status[hwnd] = ("Đang thu nhỏ, bỏ qua", "err")
+                    continue
+                if not responsive(hwnd):
+                    self.status[hwnd] = ("Đang treo, chờ...", "err")
+                    continue
+                pos = self._locate(hwnd, cfg)
+                if stop.is_set():
+                    return
+                if pos is None:
+                    self.spots.pop(hwnd, None)
+                    self.status[hwnd] = ("Đang chờ chữ hiện ra...", "run")
+                    continue
+                self.spots[hwnd] = pos
+                asked = time.monotonic()
+                with clicks:
+                    # Trong lúc xếp hàng màn hình có thể đã đổi, hoặc cửa sổ vừa treo: không
+                    # được giữ con trỏ để chờ nó vì các cửa sổ khác đang đợi.
+                    if stop.is_set():
+                        return
+                    if not responsive(hwnd):
+                        continue
+                    if time.monotonic() - asked > STALE_SECONDS:
+                        pos = self._locate(hwnd, cfg)
+                        if pos is None:
+                            continue
+                        self.spots[hwnd] = pos
+                    ok = click_at(hwnd, *pos, stop, self.fast)
+                if ok:
+                    clicked = (cfg["text"], time.monotonic())
+                    count[hwnd] = count.get(hwnd, 0) + 1
+                    self.status[hwnd] = (f"Bấm {count[hwnd]} lần {time.strftime('%H:%M:%S')}", "ok")
+                elif not stop.is_set():
+                    retry_at = time.monotonic() + BLOCKED_SECONDS
+                    self.status[hwnd] = ("Bị che / không lên trước được", "err")
+            except Exception as ex:  # noqa: BLE001
+                self.status[hwnd] = (f"Lỗi: {ex}", "err")
+
+    @staticmethod
+    def _locate(hwnd: int, cfg: dict) -> tuple[int, int] | None:
+        img = hc.capture_window(hwnd)
+        return find_target(read_groups(img), cfg["text"], img.size, cfg["hint"])

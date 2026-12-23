@@ -675,6 +675,7 @@ class App:
         except tk.TclError:
             pass
         self.settings["Tile"] = "1" if self.tile_var.get() else "0"
+        self.settings["MouseFast"] = "1" if self.mouse.fast_var.get() else "0"
         self.settings["MouseSlots"] = self.mouse.dump()
         self.settings["Selected"] = ",".join(self._selected_names())
         self.settings["PlaceId"] = self.place_var.get().strip()
