@@ -213,6 +213,17 @@ def _reg_record_name(names_path: str, name: str, taken: bool) -> None:
             f.write(name + "\n")
 
 
+# ---------------------------------------------------------------- sinh tên tăng dần
+def _to_alpha(n: int) -> str:
+    """1 -> a, 2 -> b, 26 -> z, 27 -> aa, 28 -> ab... (chữ tăng dần kiểu bảng tính)."""
+    n = max(1, n)
+    s = ""
+    while n > 0:
+        n, r = divmod(n - 1, 26)
+        s = chr(ord("a") + r) + s
+    return s
+
+
 # ---------------------------------------------------------------- OCR theo cụm từ
 def split_groups(words: list[Word]) -> list[list[Word]]:
     """Tách 1 dòng OCR thành các cụm: khoảng trống lớn hơn chiều cao chữ = nút khác."""
@@ -539,6 +550,7 @@ def run_reg_until_create(hwnd: int, clicks: ClickQueue, stop: threading.Event, f
                          set_spot: Callable[[tuple[int, int] | None], None],
                          names_path: str = REG_NAMES_FILE,
                          password: str = REG_PASSWORD,
+                         make_name: Callable[[], str] | None = None,
                          birth_from: int = REG_BIRTH_FROM,
                          birth_to: int = REG_BIRTH_TO) -> bool:
     """Chạy kịch bản REG từ Create Account -> Date -> chọn năm -> Confirm Birthday ->
@@ -572,15 +584,24 @@ def run_reg_until_create(hwnd: int, clicks: ClickQueue, stop: threading.Event, f
         return False
 
     claimed_name: str | None = None
+    attempts = 0
     while not stop.is_set():
-        name = _reg_claim_name(names_path)
-        if not name:
-            set_status("REG hết tên trong names.txt", "err")
-            return False
+        if make_name is not None:
+            attempts += 1
+            if attempts > 60:
+                set_status("REG thử quá nhiều tên, dừng cửa sổ này", "err")
+                return False
+            name = make_name()
+        else:
+            name = _reg_claim_name(names_path)
+            if not name:
+                set_status("REG hết tên trong names.txt", "err")
+                return False
         set_status(f"REG: gõ tên '{name}'...", "run")
         _, pos, _ = _reg_wait_box(hwnd, "Don't use your real name", stop, set_status, timeout=30.0)
         if not pos:
-            _reg_record_name(names_path, name, taken=False)
+            if make_name is None:
+                _reg_record_name(names_path, name, taken=False)
             set_spot(None)
             set_status("REG không thấy ô tên", "err")
             return False
@@ -593,7 +614,8 @@ def run_reg_until_create(hwnd: int, clicks: ClickQueue, stop: threading.Event, f
         stop.wait(2.5)
         joined = " ".join(group_text(g).lower() for g in read_groups(hc.capture_window(hwnd)))
         if any(err in joined for err in REG_USERNAME_ERRORS):
-            _reg_record_name(names_path, name, taken=True)
+            if make_name is None:
+                _reg_record_name(names_path, name, taken=True)
             set_status(f"Tên '{name}' trùng, đổi tên...", "err")
             continue
         claimed_name = name
@@ -617,7 +639,8 @@ def run_reg_until_create(hwnd: int, clicks: ClickQueue, stop: threading.Event, f
     if not click_step("Create Account", "Create Account#-1"):
         return False
     set_spot(None)
-    _reg_record_name(names_path, claimed_name, taken=False)
+    if make_name is None:
+        _reg_record_name(names_path, claimed_name, taken=False)
     set_status(f"REG xong tới Create Account ({claimed_name})", "ok")
     return True
 
@@ -644,6 +667,10 @@ class MouseTab:
         self.cursors: dict[int, CursorOverlay] = {}
         self.fast = app.settings.get("MouseFast", "1") == "1"
         self.reg_mode = app.settings.get("MouseRegMode", "1") == "1"
+        # --- tài khoản REG tự tăng dần ---
+        self.reg_make_name: Callable[[], str] | None = None  # có giá trị khi đang chạy
+        self.reg_counter: dict | None = None                 # giữ số đếm để lưu lại
+        self.reg_pass = app.settings.get("MouseRegPass", REG_PASSWORD)
 
         # --- bên trái: danh sách cửa sổ ---
         self.left = ttk.Frame(left_parent)
@@ -715,8 +742,61 @@ class MouseTab:
         self.reg_var = tk.BooleanVar(value=self.reg_mode)
         ttk.Checkbutton(opts, text="Kịch bản REG (tới Create Account)", variable=self.reg_var,
                         command=self._on_reg_mode).pack(side="left", padx=(10, 0))
+
+        # --- khung nhập tài khoản REG (tên + mật khẩu + công thức tăng dần) ---
+        reg = ttk.LabelFrame(t, text="Tài khoản REG (để trống Tên = dùng names.txt)", padding=8)
+        reg.grid(row=8, column=0, columnspan=2, sticky="we", pady=(8, 0))
+        reg.columnconfigure(1, weight=1)
+        ttk.Label(reg, text="Tên tài khoản:").grid(row=0, column=0, sticky="w")
+        self.reg_prefix_var = tk.StringVar(value=app.settings.get("MouseRegPrefix", ""))
+        ttk.Entry(reg, textvariable=self.reg_prefix_var, width=22).grid(
+            row=0, column=1, columnspan=3, sticky="we", pady=(0, 4))
+        ttk.Label(reg, text="Mật khẩu:").grid(row=1, column=0, sticky="w")
+        self.reg_pass_var = tk.StringVar(value=self.reg_pass)
+        pass_wrap = ttk.Frame(reg)
+        pass_wrap.grid(row=1, column=1, columnspan=3, sticky="we", pady=(0, 4))
+        pass_wrap.columnconfigure(0, weight=1)
+        self.reg_pass_entry = ttk.Entry(pass_wrap, textvariable=self.reg_pass_var,
+                                        show="*", width=18)
+        self.reg_pass_entry.grid(row=0, column=0, sticky="we")
+        self.reg_pass_shown = False
+        self._eye_color = colors["fg"]
+        eye_bg = ttk.Style().lookup("TFrame", "background") or "#2b2b2b"
+        if not str(eye_bg).startswith("#"):
+            eye_bg = "#2b2b2b"
+        self._eye_imgs = self._make_eye_images(eye_bg, colors["fg"])
+        if self._eye_imgs:
+            self.reg_eye = tk.Label(pass_wrap, bd=0, bg=eye_bg, cursor="hand2")
+        else:
+            self.reg_eye = tk.Canvas(pass_wrap, width=20, height=14, bd=0,
+                                     highlightthickness=0, bg=eye_bg, cursor="hand2")
+        self.reg_eye.grid(row=0, column=1, padx=(6, 0))
+        self.reg_eye.bind("<Button-1>", lambda _e: self._toggle_pass())
+        self._draw_eye()
+        ttk.Label(reg, text="Tăng dần:").grid(row=2, column=0, sticky="w")
+        self.reg_incr_var = tk.StringVar(
+            value="Chữ (a,b,c)" if app.settings.get("MouseRegIncr", "num") == "alpha"
+            else "Số (001)")
+        incr_box = ttk.Combobox(reg, textvariable=self.reg_incr_var, state="readonly", width=11,
+                                values=("Số (001)", "Chữ (a,b,c)"))
+        incr_box.grid(row=2, column=1, sticky="w")
+        ttk.Label(reg, text="Bắt đầu:").grid(row=2, column=2, sticky="e", padx=(6, 2))
+        self.reg_start_var = tk.StringVar(value=app.settings.get("MouseRegStart", "1"))
+        ttk.Spinbox(reg, from_=0, to=1000000, width=7, textvariable=self.reg_start_var).grid(
+            row=2, column=3, sticky="w")
+        ttk.Label(reg, text="Số chữ số:").grid(row=3, column=0, sticky="w", pady=(4, 0))
+        self.reg_width_var = tk.StringVar(value=app.settings.get("MouseRegWidth", "3"))
+        ttk.Spinbox(reg, from_=1, to=8, width=5, textvariable=self.reg_width_var).grid(
+            row=3, column=1, sticky="w", pady=(4, 0))
+        self.reg_preview = ttk.Label(reg, foreground=colors["muted"], wraplength=250,
+                                     justify="left")
+        self.reg_preview.grid(row=4, column=0, columnspan=4, sticky="w", pady=(6, 0))
+        for v in (self.reg_prefix_var, self.reg_incr_var, self.reg_start_var, self.reg_width_var):
+            v.trace_add("write", lambda *_a: self._reg_preview_update())
+        self._reg_preview_update()
+
         self.run_btn = ttk.Button(t, text=PLAY_TEXT, command=self.toggle)
-        self.run_btn.grid(row=8, column=0, columnspan=2, sticky="we", pady=(12, 0), ipady=4)
+        self.run_btn.grid(row=9, column=0, columnspan=2, sticky="we", pady=(12, 0), ipady=4)
         t.columnconfigure(0, weight=1)
         if hc is None:
             self.scan_btn.state(["disabled"])
@@ -752,6 +832,84 @@ class MouseTab:
     def _on_reg_mode(self) -> None:
         self.reg_mode = self.reg_var.get()
         self.app.settings["MouseRegMode"] = "1" if self.reg_mode else "0"
+        self.app._save()
+
+    # ---- công thức tên tài khoản REG -------------------------------------
+    def _reg_incr_mode(self) -> str:
+        return "alpha" if self.reg_incr_var.get().startswith("Chữ") else "num"
+
+    def _reg_make_name(self, n: int) -> str:
+        """Ghép tên = tiền tố + số/chữ tăng dần theo cấu hình hiện tại."""
+        prefix = self.reg_prefix_var.get().strip()
+        if self._reg_incr_mode() == "alpha":
+            return prefix + _to_alpha(n)
+        try:
+            width = max(1, int(self.reg_width_var.get()))
+        except (ValueError, tk.TclError):
+            width = 1
+        return prefix + str(max(0, n)).zfill(width)
+
+    def _make_eye_images(self, bg_hex: str, fg_hex: str):
+        """Vẽ con mắt bằng PIL (phóng to 5x rồi thu nhỏ) cho mượt, không răng cưa.
+        Trả về {True: mắt mở, False: mắt gạch chéo} dạng PhotoImage, hoặc None nếu thiếu PIL."""
+        try:
+            from PIL import Image, ImageDraw, ImageTk
+        except Exception:  # noqa: BLE001
+            return None
+        w, h, s = 20, 14, 5
+
+        def build(slashed: bool):
+            img = Image.new("RGB", (w * s, h * s), bg_hex)
+            d = ImageDraw.Draw(img)
+            lw = max(2, round(1.4 * s))
+            m = 2.5 * s
+            bbox = (m, m, w * s - m, h * s - m)
+            d.arc(bbox, 20, 160, fill=fg_hex, width=lw)      # mi dưới
+            d.arc(bbox, 200, 340, fill=fg_hex, width=lw)     # mi trên
+            cx, cy, r = w * s / 2, h * s / 2, 2.8 * s
+            d.ellipse((cx - r, cy - r, cx + r, cy + r), outline=fg_hex, width=lw)
+            d.ellipse((cx - s, cy - s, cx + s, cy + s), fill=fg_hex)
+            if slashed:
+                d.line((3 * s, (h - 2.5) * s, (w - 3) * s, 2.5 * s), fill=fg_hex, width=lw)
+            return ImageTk.PhotoImage(img.resize((w, h), Image.LANCZOS))
+
+        return {True: build(False), False: build(True)}
+
+    def _draw_eye(self) -> None:
+        """Cập nhật icon con mắt: mở = đang hiện mật khẩu, có gạch chéo = đang ẩn."""
+        if self._eye_imgs:
+            self.reg_eye.config(image=self._eye_imgs[self.reg_pass_shown])
+            return
+        c = self.reg_eye                        # fallback: vẽ Canvas nhỏ, mảnh
+        col = self._eye_color
+        c.delete("all")
+        c.create_arc(2, 1, 18, 13, start=20, extent=140, style="arc", outline=col)
+        c.create_arc(2, 1, 18, 13, start=200, extent=140, style="arc", outline=col)
+        c.create_oval(7, 4, 13, 10, outline=col)
+        c.create_oval(9, 6, 11, 8, fill=col, outline=col)
+        if not self.reg_pass_shown:
+            c.create_line(4, 12, 16, 2, fill=col)
+
+    def _toggle_pass(self) -> None:
+        self.reg_pass_shown = not self.reg_pass_shown
+        self.reg_pass_entry.config(show="" if self.reg_pass_shown else "*")
+        self._draw_eye()
+
+    def _reg_preview_update(self) -> None:
+        try:
+            start = int(self.reg_start_var.get())
+        except (ValueError, tk.TclError):
+            start = 1
+        sample = ", ".join(self._reg_make_name(start + i) for i in range(3))
+        self.reg_preview.config(text="Ví dụ: " + sample + " ...")
+
+    def _save_reg(self) -> None:
+        s = self.app.settings
+        s["MouseRegPrefix"] = self.reg_prefix_var.get()
+        s["MouseRegPass"] = self.reg_pass_var.get()
+        s["MouseRegIncr"] = self._reg_incr_mode()
+        s["MouseRegStart"] = self.reg_start_var.get()
+        s["MouseRegWidth"] = self.reg_width_var.get()
         self.app._save()
 
     def _draw_cursors(self) -> None:
@@ -880,6 +1038,11 @@ class MouseTab:
                 self.thread = None
                 self.run_btn.config(text=PLAY_TEXT)
                 self.run_btn.state(["!disabled"])
+                if self.reg_counter is not None:
+                    # nhớ số kế tiếp để lần chạy sau không trùng tên
+                    self.reg_start_var.set(str(self.reg_counter["n"]))
+                    self.reg_counter = self.reg_make_name = None
+                    self._save_reg()
             self._draw_cursors()
             if (visible or self.running) and time.monotonic() >= self.next_refresh:
                 self.next_refresh = time.monotonic() + (0.3 if self.running else REFRESH_SECONDS)
@@ -980,6 +1143,26 @@ class MouseTab:
             if not ready():
                 self.app.status_var.set("Cửa sổ đã mở, chưa có chữ cần bấm. Dùng F8 hoặc nhập chữ rồi Play lại.")
                 return
+        # Chuẩn bị bộ sinh tên REG tăng dần (dùng chung, khoá để các cửa sổ không trùng).
+        self.reg_make_name, self.reg_counter = None, None
+        self.reg_pass = self.reg_pass_var.get().strip() or REG_PASSWORD
+        if self.reg_mode and self.reg_prefix_var.get().strip():
+            self._save_reg()
+            try:
+                start = int(self.reg_start_var.get())
+            except (ValueError, tk.TclError):
+                start = 1
+            counter = {"n": start}
+            lock = threading.Lock()
+
+            def make_name() -> str:
+                with lock:
+                    n = counter["n"]
+                    counter["n"] += 1
+                return self._reg_make_name(n)
+
+            self.reg_make_name, self.reg_counter = make_name, counter
+
         self.status, self.spots = {}, {}
         self.stop_event = threading.Event()
         self.thread = threading.Thread(target=self._run, args=(self.stop_event,), daemon=True)
@@ -1036,6 +1219,7 @@ class MouseTab:
                 ok = run_reg_until_create(
                     hwnd=hwnd, clicks=clicks, stop=stop, fast=self.fast,
                     set_status=set_status, set_spot=set_spot,
+                    make_name=self.reg_make_name, password=self.reg_pass,
                 )
                 if ok:
                     done_reg.add(hwnd)

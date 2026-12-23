@@ -10,7 +10,10 @@
       "Bash(python -m py_compile two_mice_test.py)",
       "Bash(git check-ignore *)",
       "Bash(python - \"C:/Users/PV01/AppData/Local/Temp/claude/347a3fbbe26d9c2e/ece2c1a0-d6c9-491d-a379-df44d53a8549/tasks/wzizd6ps2.output\")",
-      "Read(//d/Project/Roblox/**)"
+      "Read(//d/Project/Roblox/**)",
+      "Bash(python -c \"import ast; ast.parse\\(open\\('mouse_tab.py',encoding='utf-8'\\).read\\(\\)\\); print\\('OK cú pháp'\\)\")",
+      "mcp__claude-vscode__getDiagnostics",
+      "Bash(python -c \"import ast; ast.parse\\(open\\('mouse_tab.py',encoding='utf-8'\\).read\\(\\)\\); print\\('OK'\\)\")"
     ]
   }
 }
