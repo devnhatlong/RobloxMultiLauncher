@@ -1,4 +1,5 @@
-"""Tab "Chuột": mỗi cửa sổ Roblox có chữ cần bấm + nhịp bấm riêng.
+"""Tab "AU_REG": nút Play mở đủ số cửa sổ Roblox không đăng nhập rồi tự bấm chuột.
+Mỗi cửa sổ có chữ cần bấm + nhịp bấm riêng.
 
 App chụp cửa sổ, OCR tìm chữ rồi bấm chuột thật vào đó. Roblox bỏ qua click gửi ngầm
 (PostMessage) nên phải dùng chuột thật.
@@ -7,7 +8,7 @@ Mỗi cửa sổ có 1 luồng riêng: tự chụp, tự chờ chữ hiện ra, 
 bị treo không làm chậm cửa sổ khác. Chỉ lúc bấm mới xếp hàng, vì Windows có 1 con trỏ.
 
   F8  = lấy chữ dưới con trỏ, lưu cho cửa sổ đó
-  F10 = chạy / dừng
+  F10 = Play / dừng
 """
 from __future__ import annotations
 
@@ -32,6 +33,7 @@ VK_F8, VK_F10 = 0x77, 0x79
 POLL_MS = 40
 REFRESH_SECONDS = 1.0
 DEFAULT_EVERY = 5
+PLAY_TEXT = "▶ Play (F10)"
 RETRY_SECONDS = 1.0    # chưa thấy chữ (đang load) thì bao lâu xem lại
 BLOCKED_SECONDS = 3.0  # bị che / không lên trước được thì chờ lâu hơn, khỏi giành cửa sổ liên tục
 STALE_SECONDS = 0.7    # xếp hàng lâu hơn mức này thì tìm lại chữ trước khi bấm
@@ -309,21 +311,33 @@ class MouseTab:
 
         # --- bên phải ---
         t = ttk.Frame(tabs, padding=10)
-        tabs.add(t, text="Chuột")
-        ttk.Label(t, text="Chữ cần bấm:").grid(row=0, column=0, columnspan=2, sticky="w")
+        tabs.add(t, text="AU_REG")
+        row = ttk.Frame(t)
+        row.grid(row=0, column=0, columnspan=2, sticky="w")
+        ttk.Checkbutton(row, text="Multi Roblox", variable=app.multi_var,
+                        command=app._toggle_multi).pack(side="left")
+        ttk.Checkbutton(row, text="Tự xếp cửa sổ", variable=app.tile_var,
+                        command=app._save).pack(side="left", padx=(12, 0))
+        row = ttk.Frame(t)
+        row.grid(row=1, column=0, columnspan=2, sticky="w", pady=(8, 8))
+        ttk.Label(row, text="Số cửa sổ:").pack(side="left")
+        app.blank_spin = ttk.Spinbox(row, from_=1, to=50, width=6,
+                                     textvariable=app.blank_count_var)
+        app.blank_spin.pack(side="left", padx=(8, 0))
+        ttk.Label(t, text="Chữ cần bấm:").grid(row=2, column=0, columnspan=2, sticky="w")
         self.text_var = tk.StringVar()
         self.text_box = ttk.Combobox(t, textvariable=self.text_var, width=18)
-        self.text_box.grid(row=1, column=0, sticky="we", pady=(2, 0))
+        self.text_box.grid(row=3, column=0, sticky="we", pady=(2, 0))
         self.scan_btn = ttk.Button(t, text="Quét chữ", command=self._scan, width=9)
-        self.scan_btn.grid(row=1, column=1, padx=(4, 0), pady=(2, 0))
+        self.scan_btn.grid(row=3, column=1, padx=(4, 0), pady=(2, 0))
         row = ttk.Frame(t)
-        row.grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        row.grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
         ttk.Label(row, text="Bấm mỗi (giây):").pack(side="left")
         self.every_var = tk.StringVar(value=str(DEFAULT_EVERY))
         ttk.Spinbox(row, from_=1, to=3600, width=6, textvariable=self.every_var).pack(
             side="left", padx=(8, 0))
         row = ttk.Frame(t)
-        row.grid(row=3, column=0, columnspan=2, sticky="we", pady=(8, 0))
+        row.grid(row=5, column=0, columnspan=2, sticky="we", pady=(8, 0))
         row.columnconfigure((0, 1), weight=1, uniform="b")
         ttk.Button(row, text="Lưu cửa sổ chọn", command=lambda: self._store(False)).grid(
             row=0, column=0, sticky="we", padx=(0, 4))
@@ -333,16 +347,15 @@ class MouseTab:
             "Để trống chữ = không bấm cửa sổ đó. Lúc chạy, chuột bị chiếm mỗi khi bấm; "
             "F10 để dừng." if hc else
             f"Cần cài: pip install pillow winocr\n({error})")).grid(
-            row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
+            row=6, column=0, columnspan=2, sticky="w", pady=(8, 0))
         self.fast_var = tk.BooleanVar(value=self.fast)
         ttk.Checkbutton(t, text="Bấm nhanh", variable=self.fast_var,
-                        command=self._on_fast).grid(row=5, column=0, columnspan=2, sticky="w",
+                        command=self._on_fast).grid(row=7, column=0, columnspan=2, sticky="w",
                                                      pady=(8, 0))
-        self.run_btn = ttk.Button(t, text="▶ Bắt đầu (F10)", command=self.toggle)
-        self.run_btn.grid(row=6, column=0, columnspan=2, sticky="we", pady=(12, 0), ipady=4)
+        self.run_btn = ttk.Button(t, text=PLAY_TEXT, command=self.toggle)
+        self.run_btn.grid(row=8, column=0, columnspan=2, sticky="we", pady=(12, 0), ipady=4)
         t.columnconfigure(0, weight=1)
         if hc is None:
-            self.run_btn.state(["disabled"])
             self.scan_btn.state(["disabled"])
         app.root.after(POLL_MS, self._poll)
 
@@ -473,12 +486,12 @@ class MouseTab:
 
     def _poll(self) -> None:
         try:
-            visible = self.app.tab_var.get() == 3
+            visible = self.app.tab_var.get() == 2
             f8, f10 = self._pressed(VK_F8), self._pressed(VK_F10)
-            if hc and (visible or self.running):
+            if visible or self.running or self.app.blank_running:
                 if f10:
                     self.toggle()
-                if f8:
+                if f8 and hc:
                     self._grab_text()
             if self.message is not None:
                 msg, self.message = self.message, None
@@ -496,7 +509,7 @@ class MouseTab:
                 self.next_refresh = 0.0
             if self.thread is not None and not self.thread.is_alive():
                 self.thread = None
-                self.run_btn.config(text="▶ Bắt đầu (F10)")
+                self.run_btn.config(text=PLAY_TEXT)
                 self.run_btn.state(["!disabled"])
             self._draw_cursors()
             if (visible or self.running) and time.monotonic() >= self.next_refresh:
@@ -571,12 +584,33 @@ class MouseTab:
             self.run_btn.state(["disabled"])
             self.app.status_var.set("Đang dừng chuột...")
             return
+        if self.app.blank_running:  # đang mở cửa sổ -> dừng, không mở tiếp
+            self.app.run_stop.set()
+            self.run_btn.state(["disabled"])
+            self.app.status_var.set("Đang dừng mở cửa sổ...")
+            return
         if self.app.busy:
-            self.app.status_var.set("Đang mở Roblox / Auto check, chờ xong rồi chạy chuột.")
+            self.app.status_var.set("Đang mở Roblox / Auto check, chờ xong rồi bấm Play.")
+            return
+        self.app._play(auto=False, blank=True)  # mở đủ cửa sổ xong sẽ gọi start()
+
+    def start(self) -> None:
+        """Chạy chuột trên các cửa sổ đang mở."""
+        if self.running:
+            return
+        if hc is None:
+            self.app.status_var.set("Đã mở cửa sổ. Muốn tự bấm: pip install pillow winocr")
             return
         self._refresh()
-        if not any(self.slots.get(s, {}).get("text") for s in self.win_slot.values()):
-            self.app.status_var.set("Chưa cửa sổ nào có chữ cần bấm. Dùng F8 hoặc nhập rồi lưu.")
+
+        def ready() -> bool:
+            return any(self.slots.get(s, {}).get("text") for s in self.win_slot.values())
+        if not ready() and self.text_var.get().strip():
+            self._store(True)  # mới nhập chữ mà chưa bấm lưu -> dùng cho tất cả
+            if not ready():
+                return  # _store đã báo lỗi
+        if not ready():
+            self.app.status_var.set("Cửa sổ đã mở, chưa có chữ cần bấm. Dùng F8 hoặc nhập chữ rồi Play lại.")
             return
         self.status, self.spots = {}, {}
         self.stop_event = threading.Event()

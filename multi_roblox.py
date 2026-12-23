@@ -36,7 +36,7 @@ except Exception as _ex:  # noqa: BLE001
     hc = None
     HC_ERROR = str(_ex)
 
-from mouse_tab import MouseTab
+from mouse_tab import PLAY_TEXT, MouseTab
 
 APP_TITLE = "Multi Roblox Launcher"
 # Auto check v2: canh cửa sổ game bấy nhiêu giây sau khi nó hiện ra để bắt bảng check human.
@@ -464,6 +464,7 @@ class App:
         self.settings = load_settings()
         self.busy = False
         self.auto_running = False
+        self.blank_running = False  # nút Play của tab AU_REG đang mở cửa sổ
         self.run_stop = threading.Event()  # nút "⏹ Dừng" / đóng app -> dừng Auto check
 
         root.title(APP_TITLE)
@@ -477,11 +478,6 @@ class App:
         self.cookies = load_cookies()
         left = self.left = ttk.Frame(main)
         left.pack(side="left", fill="both", expand=True)
-        # Thay cho danh sách acc khi ở tab "Không acc".
-        self.left_blank = ttk.Frame(main)
-        ttk.Label(self.left_blank, foreground=C_MUTED, justify="center", text=(
-            "Chế độ Không acc\n\nMở cửa sổ Roblox không đăng nhập,\n"
-            "không dùng danh sách tài khoản.")).place(relx=0.5, rely=0.45, anchor="center")
 
         list_box = ttk.Frame(left)
         list_box.pack(fill="both", expand=True)
@@ -522,9 +518,9 @@ class App:
         self.tab_var = tk.IntVar(value=0)
         tab_bar = ttk.Frame(right)
         tab_bar.pack(fill="x")
-        tab_bar.columnconfigure((0, 1, 2, 3), weight=1, uniform="tab")
+        tab_bar.columnconfigure((0, 1, 2), weight=1, uniform="tab")
         self.tab_lines: list[tk.Frame] = []
-        for i, text in enumerate(("Auto check v2", "Nhiều cửa sổ", "Không acc", "Chuột")):
+        for i, text in enumerate(("Auto check v2", "Nhiều cửa sổ", "AU_REG")):
             ttk.Radiobutton(tab_bar, text=text, value=i, variable=self.tab_var,
                             style="Tab.Toolbutton", command=self._on_tab_click).grid(
                 row=0, column=i, sticky="we")
@@ -582,7 +578,7 @@ class App:
         ttk.Label(t_multi, text="Delay (giây):").grid(row=5, column=0, sticky="w", pady=(6, 0))
         ttk.Spinbox(t_multi, from_=0, to=60, width=6, textvariable=self.delay_var).grid(
             row=5, column=1, sticky="w", pady=(6, 0))
-        # Dùng chung cho tab Nhiều cửa sổ & Không acc.
+        # Dùng chung cho tab Nhiều cửa sổ & AU_REG.
         self.tile_var = tk.BooleanVar(value=self.settings.get("Tile", "1") == "1")
         ttk.Checkbutton(t_multi, text="Tự xếp cửa sổ", variable=self.tile_var,
                         command=self._save).grid(row=6, column=0, columnspan=2, sticky="w",
@@ -591,33 +587,15 @@ class App:
                                    command=lambda: self._play(auto=False))
         self.play_btn.grid(row=7, column=0, columnspan=2, sticky="we", pady=(14, 0), ipady=4)
 
-        # --- Tab 3: Mở N cửa sổ không đăng nhập (bỏ qua acc đang chọn) ---
-        t_blank = ttk.Frame(self.tabs, padding=10)
-        self.tabs.add(t_blank, text="Không acc")
-        ttk.Checkbutton(t_blank, text="Multi Roblox", variable=self.multi_var,
-                        command=self._toggle_multi).grid(row=0, column=0, columnspan=2, sticky="w")
-        ttk.Label(t_blank, text="Số cửa sổ:").grid(row=3, column=0, sticky="w", pady=(8, 0))
+        # --- Tab 3: mở N cửa sổ không đăng nhập rồi tự bấm chuột, xem mouse_tab.py ---
         self.blank_count_var = tk.IntVar(value=self._int_setting("BlankCount", 2))
-        self.blank_spin = ttk.Spinbox(t_blank, from_=1, to=50, width=6,
-                                      textvariable=self.blank_count_var)
-        self.blank_spin.grid(row=3, column=1, sticky="w", padx=(8, 0), pady=(8, 0))
-        ttk.Label(t_blank, foreground=C_MUTED, wraplength=190, justify="left",
-                  text="→ không đăng nhập").grid(
-            row=4, column=0, columnspan=2, sticky="w")
-        ttk.Checkbutton(t_blank, text="Tự xếp cửa sổ", variable=self.tile_var,
-                        command=self._save).grid(row=6, column=0, columnspan=2, sticky="w",
-                                                 pady=(8, 0))
-        self.blank_btn = ttk.Button(t_blank, text="▶ Mở Roblox",
-                                    command=lambda: self._play(auto=False, blank=True))
-        self.blank_btn.grid(row=7, column=0, columnspan=2, sticky="we", pady=(14, 0), ipady=4)
-
-        # --- Tab 4: Chuột (mỗi cửa sổ 1 chữ cần bấm + nhịp riêng), xem mouse_tab.py ---
         self.win_order: list[int] = []  # thứ tự cửa sổ Roblox để xếp lưới / đánh số ổn định
         self.mouse = MouseTab(self, main, self.tabs, {
             "ok": C_OK, "err": C_ERR, "fg": C_FG, "muted": C_MUTED}, HC_ERROR)
 
         try:
-            self.tabs.select(int(self.settings.get("Tab", "0")))
+            # Bản cũ có tab 3 (Chuột), nay gộp vào tab 2.
+            self.tabs.select(min(int(self.settings.get("Tab", "0")), 2))
         except (ValueError, tk.TclError):
             pass
         self.tab_var.set(self.tabs.index(self.tabs.select()))
@@ -648,9 +626,9 @@ class App:
     def _paint_tab_lines(self) -> None:
         for i, line in enumerate(self.tab_lines):
             line.config(bg=C_SEL if i == self.tab_var.get() else C_BORDER)
-        # Bên trái: danh sách tài khoản; tab "Không acc" ẩn đi; tab "Chuột" là các cửa sổ.
-        show = {2: self.left_blank, 3: self.mouse.left}.get(self.tab_var.get(), self.left)
-        for pane in (self.left, self.left_blank, self.mouse.left):
+        # Bên trái: danh sách tài khoản; tab "AU_REG" là các cửa sổ Roblox.
+        show = self.mouse.left if self.tab_var.get() == 2 else self.left
+        for pane in (self.left, self.mouse.left):
             if pane is not show:
                 pane.pack_forget()
         if not show.winfo_manager():
@@ -752,7 +730,8 @@ class App:
     # ---- actions ----------------------------------------------------------
     def _play(self, auto: bool, blank: bool = False) -> None:
         """auto=True: nút của tab Auto check v2; False: nút của tab Mở nhiều cửa sổ.
-        blank=True: tab Không acc -> N cửa sổ không đăng nhập, bỏ qua acc đang chọn."""
+        blank=True: nút Play của tab AU_REG -> mở thêm cho đủ N cửa sổ không
+        đăng nhập (bỏ qua acc đang chọn) rồi chạy chuột."""
         if self.busy:
             if self.auto_running and auto:  # nút Auto đang là "⏹ Dừng"
                 self.run_stop.set()
@@ -807,6 +786,13 @@ class App:
                                f"chỉ mở được 1 cửa sổ ({jobs[0][0]}).\n\nTiếp tục?"):
                 return
             jobs = jobs[:1]
+        if blank:
+            opened = len(self.sync_windows())
+            if opened >= n:  # đã đủ cửa sổ -> chỉ chạy chuột
+                self.mouse.start()
+                return
+            if not multi or multi_enabled():  # chưa bật được multi thì bên dưới đóng hết, mở lại đủ N
+                jobs = jobs[opened:]
         n = len(jobs)
 
         try:
@@ -827,13 +813,17 @@ class App:
 
         self.busy = True
         self.auto_running = auto
+        self.blank_running = blank
         self.run_stop = threading.Event()
         if auto:
             self.auto_btn.config(text="⏹ Dừng")  # bấm lại để dừng giữa chừng
         else:
             self.auto_btn.state(["disabled"])
         self.play_btn.state(["disabled"])
-        self.blank_btn.state(["disabled"])
+        if blank:
+            self.mouse.run_btn.config(text="⏹ Dừng (F10)")
+        else:
+            self.mouse.run_btn.state(["disabled"])
 
         tile = not auto and self.tile_var.get()
 
@@ -916,12 +906,16 @@ class App:
             finally:
                 self.busy = False
                 self.auto_running = False
+                self.blank_running = False
 
                 def reset_btn() -> None:
                     self.auto_btn.config(text="▶ Bắt đầu Auto check")
                     self.auto_btn.state(["!disabled"])
                     self.play_btn.state(["!disabled"])
-                    self.blank_btn.state(["!disabled"])
+                    self.mouse.run_btn.config(text=PLAY_TEXT)
+                    self.mouse.run_btn.state(["!disabled"])
+                    if blank and ok and not self.run_stop.is_set():
+                        self.mouse.start()
                 self.root.after(0, reset_btn)
 
         threading.Thread(target=work, daemon=True).start()
