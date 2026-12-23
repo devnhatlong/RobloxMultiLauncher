@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(wc -l *.py)",
+      "Bash(python \"C:/Users/PV01/AppData/Local/Temp/claude/s/371322958220/scratchpad/minsize.py\")",
+      "Bash(python -)",
+      "Bash(python -m py_compile multi_roblox.py mouse_tab.py)",
+      "Bash(tasklist //FI \"IMAGENAME eq RobloxPlayerBeta.exe\" //NH)",
+      "WebFetch(domain:www.mousemux.com)",
+      "Bash(python -m py_compile two_mice_test.py)",
+      "Bash(git check-ignore *)"
+    ]
+  }
+}

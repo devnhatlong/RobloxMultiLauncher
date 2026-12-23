@@ -37,6 +37,11 @@ Hoặc nhấp đúp vào `run.bat` để chạy mà không hiện cửa sổ con
     Các tính năng khác vẫn chạy được khi chưa cài.
   - Vì nhấn giữ bằng chuột thật, nếu nhiều cửa sổ cùng bị check thì app xử lý lần lượt từng cửa sổ.
     Trong lúc đó không động vào chuột.
+- **Chuột**: mỗi cửa sổ Roblox có chữ cần bấm và nhịp bấm riêng. App dùng OCR tìm chữ đó rồi bấm chuột thật vào.
+  - **F8**: rê chuột lên một nút trong Roblox rồi bấm F8 để lưu chữ của nút đó cho cửa sổ đó.
+    Cũng có thể nhập tay, hoặc bấm **Quét chữ** rồi chọn trong danh sách.
+  - **F10**: chạy hoặc dừng. Chuột đi lần lượt từng cửa sổ, bấm xong thì trả về chỗ cũ.
+  - Cấu hình lưu theo số cửa sổ (#1, #2...). Cần cài `pip install -r requirements.txt`.
 - **Place ID**: để trống thì mở màn hình chính của app. Có số thì vào thẳng game đó. Chỉ có tác dụng khi đăng nhập bằng cookie.
 - **Multi Roblox**: khi bật, app giữ `ROBLOX_singletonMutex` để nhiều client chạy được cùng lúc.
   Cần bật trước khi mở cửa sổ Roblox đầu tiên. Nếu Roblox đang chạy, app sẽ hỏi có đóng nó trước không.

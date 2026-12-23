@@ -36,6 +36,8 @@ except Exception as _ex:  # noqa: BLE001
     hc = None
     HC_ERROR = str(_ex)
 
+from mouse_tab import MouseTab
+
 APP_TITLE = "Multi Roblox Launcher"
 # Auto check v2: canh cửa sổ game bấy nhiêu giây sau khi nó hiện ra để bắt bảng check human.
 AUTO_WATCH = 90
@@ -226,6 +228,96 @@ def kill_all_roblox(wait: float = 5.0) -> None:
     time.sleep(0.3)  # cho Windows nhả hẳn mutex/event của client cũ
 
 
+# ---------------------------------------------------------------------------
+# Xếp cửa sổ Roblox thành lưới vừa màn hình
+# ---------------------------------------------------------------------------
+_u32 = ctypes.WinDLL("user32", use_last_error=True)
+_u32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+_u32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+_u32.IsWindow.argtypes = [ctypes.c_void_p]
+_u32.IsIconic.argtypes = [ctypes.c_void_p]
+_u32.IsZoomed.argtypes = [ctypes.c_void_p]
+_u32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+_u32.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                              ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+_u32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+_ENUM_PROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+
+class _RECT(ctypes.Structure):
+    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+
+_k32.OpenProcess.restype = ctypes.c_void_p
+
+
+def _pid_exe(pid: int) -> str:
+    h = _k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        size = ctypes.c_ulong(len(buf))
+        if _k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+            return os.path.basename(buf.value).lower()
+        return ""
+    finally:
+        _k32.CloseHandle(h)
+
+
+def list_roblox_windows() -> list[int]:
+    """hwnd các cửa sổ Roblox chính đang hiện."""
+    found: list[int] = []
+
+    def cb(hwnd, _):
+        if _u32.IsWindowVisible(hwnd):
+            pid = ctypes.c_ulong()
+            _u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if _pid_exe(pid.value) == "robloxplayerbeta.exe":
+                r = _RECT()
+                _u32.GetWindowRect(hwnd, ctypes.byref(r))
+                if (r.right - r.left >= 200 and r.bottom - r.top >= 150) or _u32.IsIconic(hwnd):
+                    found.append(hwnd)
+        return True
+
+    _u32.EnumWindows(_ENUM_PROC(cb), None)
+    return found
+
+
+TILE_W, TILE_H = 480, 400  # cỡ mỗi cửa sổ khi xếp (OCR đọc được tới khoảng 400x300)
+
+
+def tile_windows(hwnds: list[int]) -> None:
+    """Thu nhỏ và xếp các cửa sổ thành lưới trên màn hình chính (trừ taskbar)."""
+    n = len(hwnds)
+    if not n:
+        return
+    area = _RECT()
+    _u32.SystemParametersInfoW(0x0030, 0, ctypes.byref(area), 0)  # SPI_GETWORKAREA
+    w, h = area.right - area.left, area.bottom - area.top
+    cols = 1
+    while cols * cols < n:
+        cols += 1
+    rows = -(-n // cols)
+    if (cols - 1) * rows >= n:  # vd 2 cửa sổ -> 2x1 thay vì 2x2
+        cols -= 1
+    # Cỡ nhỏ mà OCR vẫn đọc tốt: xếp sát nhau từ góc trên trái. Nhiều quá không đủ chỗ
+    # thì chia đều màn hình (ô nhỏ hơn TILE_W x TILE_H).
+    if (w // TILE_W) * (h // TILE_H) >= n:
+        cols, cw, ch = w // TILE_W, TILE_W, TILE_H
+    else:
+        cw, ch = w // cols, h // rows
+    for i, hwnd in enumerate(hwnds):
+        if _u32.IsIconic(hwnd) or _u32.IsZoomed(hwnd):
+            _u32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        r, c = divmod(i, cols)
+        _u32.SetWindowPos(hwnd, None, area.left + c * cw, area.top + r * ch, cw, ch,
+                          # SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING. Cờ cuối để
+                          # vượt cỡ tối thiểu 800x630 mà Roblox tự đặt.
+                          0x0004 | 0x0010 | 0x0400)
+
+
 def open_window(exe: str, multi: bool, uri: str | None = None) -> subprocess.Popen:
     """Mở 1 cửa sổ Roblox Player. uri=None -> giống shortcut "Roblox Player" ở
     Start menu (không đăng nhập); có uri -> đăng nhập bằng auth ticket."""
@@ -365,8 +457,13 @@ class App:
 
         # ===== Bên trái: danh sách tài khoản (chọn 1 hoặc nhiều) =====
         self.cookies = load_cookies()
-        left = ttk.Frame(main)
+        left = self.left = ttk.Frame(main)
         left.pack(side="left", fill="both", expand=True)
+        # Thay cho danh sách acc khi ở tab "Không acc".
+        self.left_blank = ttk.Frame(main)
+        ttk.Label(self.left_blank, foreground=C_MUTED, justify="center", text=(
+            "Chế độ Không acc\n\nMở cửa sổ Roblox không đăng nhập,\n"
+            "không dùng danh sách tài khoản.")).place(relx=0.5, rely=0.45, anchor="center")
 
         list_box = ttk.Frame(left)
         list_box.pack(fill="both", expand=True)
@@ -400,16 +497,16 @@ class App:
             anchor="w", pady=(4, 0))
 
         # ===== Bên phải: 2 tab, mỗi tab 1 nút bắt đầu riêng =====
-        right = ttk.Frame(main, padding=(12, 0, 0, 0))
+        right = self.right = ttk.Frame(main, padding=(12, 0, 0, 0))
         right.pack(side="left", fill="y")
         # Thanh tab tự vẽ (tab của ttk.Notebook bị lệch trên theme tối): 2 nút rộng bằng
         # nhau, tab đang chọn có gạch xanh bên dưới. Notebook bên dưới ẩn phần tab đi.
         self.tab_var = tk.IntVar(value=0)
         tab_bar = ttk.Frame(right)
         tab_bar.pack(fill="x")
-        tab_bar.columnconfigure((0, 1), weight=1, uniform="tab")
+        tab_bar.columnconfigure((0, 1, 2, 3), weight=1, uniform="tab")
         self.tab_lines: list[tk.Frame] = []
-        for i, text in enumerate(("Auto check v2", "Nhiều cửa sổ")):
+        for i, text in enumerate(("Auto check v2", "Nhiều cửa sổ", "Không acc", "Chuột")):
             ttk.Radiobutton(tab_bar, text=text, value=i, variable=self.tab_var,
                             style="Tab.Toolbutton", command=self._on_tab_click).grid(
                 row=0, column=i, sticky="we")
@@ -467,9 +564,39 @@ class App:
         ttk.Label(t_multi, text="Delay (giây):").grid(row=5, column=0, sticky="w", pady=(6, 0))
         ttk.Spinbox(t_multi, from_=0, to=60, width=6, textvariable=self.delay_var).grid(
             row=5, column=1, sticky="w", pady=(6, 0))
+        # Dùng chung cho tab Nhiều cửa sổ & Không acc.
+        self.tile_var = tk.BooleanVar(value=self.settings.get("Tile", "1") == "1")
+        ttk.Checkbutton(t_multi, text="Tự xếp cửa sổ", variable=self.tile_var,
+                        command=self._save).grid(row=6, column=0, columnspan=2, sticky="w",
+                                                 pady=(8, 0))
         self.play_btn = ttk.Button(t_multi, text="▶ Mở Roblox",
                                    command=lambda: self._play(auto=False))
-        self.play_btn.grid(row=6, column=0, columnspan=2, sticky="we", pady=(14, 0), ipady=4)
+        self.play_btn.grid(row=7, column=0, columnspan=2, sticky="we", pady=(14, 0), ipady=4)
+
+        # --- Tab 3: Mở N cửa sổ không đăng nhập (bỏ qua acc đang chọn) ---
+        t_blank = ttk.Frame(self.tabs, padding=10)
+        self.tabs.add(t_blank, text="Không acc")
+        ttk.Checkbutton(t_blank, text="Multi Roblox", variable=self.multi_var,
+                        command=self._toggle_multi).grid(row=0, column=0, columnspan=2, sticky="w")
+        ttk.Label(t_blank, text="Số cửa sổ:").grid(row=3, column=0, sticky="w", pady=(8, 0))
+        self.blank_count_var = tk.IntVar(value=self._int_setting("BlankCount", 2))
+        self.blank_spin = ttk.Spinbox(t_blank, from_=1, to=50, width=6,
+                                      textvariable=self.blank_count_var)
+        self.blank_spin.grid(row=3, column=1, sticky="w", padx=(8, 0), pady=(8, 0))
+        ttk.Label(t_blank, foreground=C_MUTED, wraplength=190, justify="left",
+                  text="→ không đăng nhập").grid(
+            row=4, column=0, columnspan=2, sticky="w")
+        ttk.Checkbutton(t_blank, text="Tự xếp cửa sổ", variable=self.tile_var,
+                        command=self._save).grid(row=6, column=0, columnspan=2, sticky="w",
+                                                 pady=(8, 0))
+        self.blank_btn = ttk.Button(t_blank, text="▶ Mở Roblox",
+                                    command=lambda: self._play(auto=False, blank=True))
+        self.blank_btn.grid(row=7, column=0, columnspan=2, sticky="we", pady=(14, 0), ipady=4)
+
+        # --- Tab 4: Chuột (mỗi cửa sổ 1 chữ cần bấm + nhịp riêng), xem mouse_tab.py ---
+        self.win_order: list[int] = []  # thứ tự cửa sổ Roblox để xếp lưới / đánh số ổn định
+        self.mouse = MouseTab(self, main, self.tabs, {
+            "ok": C_OK, "err": C_ERR, "fg": C_FG, "muted": C_MUTED}, HC_ERROR)
 
         try:
             self.tabs.select(int(self.settings.get("Tab", "0")))
@@ -479,8 +606,13 @@ class App:
         self._paint_tab_lines()
         self.tabs.bind("<<NotebookTabChanged>>", lambda _e: self._save())
 
-        ttk.Button(right, text="Đóng hết Roblox", command=self._kill_all).pack(
-            fill="x", pady=(8, 0))
+        bottom = ttk.Frame(right)
+        bottom.pack(fill="x", pady=(8, 0))
+        bottom.columnconfigure((0, 1), weight=1, uniform="bottom")
+        ttk.Button(bottom, text="Xếp cửa sổ", command=self._tile_now).grid(
+            row=0, column=0, sticky="we", padx=(0, 4))
+        ttk.Button(bottom, text="Đóng hết Roblox", command=self._kill_all).grid(
+            row=0, column=1, sticky="we")
 
         # status bar phải pack trước khi main chiếm hết chỗ -> đặt bằng before=
         self.status_var = tk.StringVar(value="Sẵn sàng.")
@@ -498,6 +630,13 @@ class App:
     def _paint_tab_lines(self) -> None:
         for i, line in enumerate(self.tab_lines):
             line.config(bg=C_SEL if i == self.tab_var.get() else C_BORDER)
+        # Bên trái: danh sách tài khoản; tab "Không acc" ẩn đi; tab "Chuột" là các cửa sổ.
+        show = {2: self.left_blank, 3: self.mouse.left}.get(self.tab_var.get(), self.left)
+        for pane in (self.left, self.left_blank, self.mouse.left):
+            if pane is not show:
+                pane.pack_forget()
+        if not show.winfo_manager():
+            show.pack(side="left", fill="both", expand=True, before=self.right)
 
     # ---- helpers ----------------------------------------------------------
     def _int_setting(self, key: str, default: int) -> int:
@@ -517,10 +656,13 @@ class App:
             self.settings["Tab"] = str(self.tabs.index(self.tabs.select()))
         except tk.TclError:
             pass
+        self.settings["Tile"] = "1" if self.tile_var.get() else "0"
+        self.settings["MouseSlots"] = self.mouse.dump()
         self.settings["Selected"] = ",".join(self._selected_names())
         self.settings["PlaceId"] = self.place_var.get().strip()
         try:
             self.settings["Count"] = str(int(self.count_var.get()))
+            self.settings["BlankCount"] = str(int(self.blank_count_var.get()))
             self.settings["Delay"] = str(int(self.delay_var.get()))
         except (tk.TclError, ValueError):
             pass
@@ -549,32 +691,67 @@ class App:
         if not initial:
             self._save()
 
+    # ---- xếp cửa sổ -------------------------------------------------------
+    def sync_windows(self) -> list[int]:
+        """Các cửa sổ Roblox đang mở, cái mở trước đứng trước."""
+        current = list_roblox_windows()
+        order = [h for h in self.win_order if h in current]
+        self.win_order = order + [h for h in current if h not in order]
+        return self.win_order
+
+    def _tile(self) -> int:
+        """Xếp lưới tất cả cửa sổ Roblox; cửa sổ mở trước nằm trước. Trả về số cửa sổ."""
+        wins = self.sync_windows()
+        tile_windows(wins)
+        return len(wins)
+
+    def _tile_now(self) -> None:
+        n = self._tile()
+        self.status_var.set(f"Đã xếp {n} cửa sổ Roblox." if n else "Không có cửa sổ Roblox nào.")
+
+    def _wait_new_window(self, before: set[int], tile: bool, timeout: float = 30) -> None:
+        """Chờ cửa sổ Roblox mới hiện ra (tối đa `timeout` giây); tile=True -> xếp lại tất cả."""
+        deadline = time.time() + timeout
+        while time.time() < deadline and not self.run_stop.is_set():
+            if set(list_roblox_windows()) - before:
+                time.sleep(1)  # cho cửa sổ ổn định kích thước ban đầu
+                if tile:
+                    self._tile()
+                return
+            time.sleep(0.3)
+
     # ---- actions ----------------------------------------------------------
-    def _play(self, auto: bool) -> None:
-        """auto=True: nút của tab Auto check v2; False: nút của tab Mở nhiều cửa sổ."""
+    def _play(self, auto: bool, blank: bool = False) -> None:
+        """auto=True: nút của tab Auto check v2; False: nút của tab Mở nhiều cửa sổ.
+        blank=True: tab Không acc -> N cửa sổ không đăng nhập, bỏ qua acc đang chọn."""
         if self.busy:
             if self.auto_running and auto:  # nút Auto đang là "⏹ Dừng"
                 self.run_stop.set()
                 self.status_var.set("Đang dừng sau bước hiện tại...")
             return
+        if self.mouse.running:
+            self.status_var.set("Chuột đang chạy, dừng (F10) rồi hãy mở Roblox.")
+            return
         multi = self.multi_var.get()
         try:
-            n = int(self.count_var.get()) if multi and not auto else 1
-            delay = max(0, int(self.delay_var.get()))
+            count_var = self.blank_count_var if blank else self.count_var
+            n = int(count_var.get()) if multi and not auto else 1
+            # Không acc: chờ cửa sổ trước hiện ra rồi mở cái tiếp, không cần delay.
+            delay = 0 if blank else max(0, int(self.delay_var.get()))
         except (tk.TclError, ValueError):
             messagebox.showwarning(APP_TITLE, "Số cửa sổ / delay phải là số.")
             return
         if n < 1:
             messagebox.showwarning(APP_TITLE, "Số cửa sổ phải >= 1.")
             return
-        place_id = self.place_var.get().strip()
+        place_id = "" if blank else self.place_var.get().strip()  # Không acc: chỉ mở app
         if place_id and not place_id.isdigit():
             messagebox.showwarning(APP_TITLE, "Place ID phải là số.")
             return
         self._save()
 
         # Danh sách cửa sổ cần mở: (tên tài khoản | None, cookie | None)
-        selected = self._selected_names()
+        selected = [] if blank else self._selected_names()
         if auto:
             if hc is None:
                 messagebox.showerror(APP_TITLE, "Auto check v2 cần cài thêm thư viện:\n\n"
@@ -624,10 +801,12 @@ class App:
         self.run_stop = threading.Event()
         if auto:
             self.auto_btn.config(text="⏹ Dừng")  # bấm lại để dừng giữa chừng
-            self.play_btn.state(["disabled"])
         else:
-            self.play_btn.state(["disabled"])
             self.auto_btn.state(["disabled"])
+        self.play_btn.state(["disabled"])
+        self.blank_btn.state(["disabled"])
+
+        tile = not auto and self.tile_var.get()
 
         def work() -> None:
             ok = 0
@@ -647,7 +826,11 @@ class App:
                             uri = build_launch_uri(get_auth_ticket(cookie), place_id)
                         self._set_status(tag + "Đang mở Roblox...")
                         before = set(hc.roblox_windows()) if auto else set()
+                        before_tile = set(list_roblox_windows()) if tile or blank else set()
                         proc = open_window(exe, multi, uri)
+                        if tile or blank:
+                            self._set_status(tag + "Chờ cửa sổ hiện ra...")
+                            self._wait_new_window(before_tile, tile)
                         if auto and name:
                             # Tuần tự: vào game -> qua check (hoặc vào game không có check)
                             # -> tắt -> acc tiếp theo.
@@ -686,6 +869,9 @@ class App:
                         f"{n_check} dính check v2 (đã bypass), {n_nocheck} không dính check"
                         + (f", {len(errors)} lỗi" if errors else "") + ".")
                 else:
+                    if tile and ok:
+                        time.sleep(2)  # Roblox đôi khi tự đổi cỡ lúc load xong -> xếp lại lần cuối
+                        self._tile()
                     self._set_status(f"Đã mở {ok}/{n} cửa sổ Roblox."
                                      + (" Giữ app này mở để multi hoạt động." if multi else ""))
                 if errors:
@@ -700,6 +886,7 @@ class App:
                     self.auto_btn.config(text="▶ Bắt đầu Auto check")
                     self.auto_btn.state(["!disabled"])
                     self.play_btn.state(["!disabled"])
+                    self.blank_btn.state(["!disabled"])
                 self.root.after(0, reset_btn)
 
         threading.Thread(target=work, daemon=True).start()
@@ -840,6 +1027,7 @@ class App:
         else:
             self.count_spin.state(["!disabled" if self.multi_var.get() else "disabled"])
             self.count_hint.config(text="→ không đăng nhập")
+        self.blank_spin.state(["!disabled" if self.multi_var.get() else "disabled"])
 
     def _remove_account(self) -> None:
         names = self._selected_names()
@@ -945,6 +1133,7 @@ class App:
             self.status_var.set("Không có Roblox nào đang chạy.")
             return
         if messagebox.askyesno(APP_TITLE, "Đóng tất cả cửa sổ Roblox?"):
+            self.mouse.stop()
             kill_all_roblox()
             self.status_var.set("Đã đóng hết Roblox.")
             if self.multi_var.get():
@@ -959,6 +1148,9 @@ class App:
                     "nhưng mở thêm sẽ bị chặn). Vẫn đóng?"):
                 return
         self.run_stop.set()
+        self.mouse.stop()
+        if self.mouse.thread is not None:
+            self.mouse.thread.join(2)  # để kịp nhả chuột nếu đang bấm dở
         disable_multi_instance()
         self.root.destroy()
 
@@ -1061,13 +1253,25 @@ def apply_dark_theme(root: tk.Tk) -> None:
     st.configure("Vertical.TScrollbar", background=C_BTN, troughcolor=C_PANEL,
                  bordercolor=C_PANEL, arrowcolor=C_MUTED, lightcolor=C_BTN, darkcolor=C_BTN)
     st.map("Vertical.TScrollbar", background=[("active", C_BTN_HOVER)])
+    st.configure("TCombobox", arrowcolor=C_FG, background=C_BTN, padding=3)
+    st.map("TCombobox", fieldbackground=[("readonly", C_FIELD)],
+           background=[("active", C_BTN_HOVER)])
+    for k, v in (("background", C_FIELD), ("foreground", C_FG),
+                 ("selectBackground", C_SEL), ("selectForeground", "#ffffff")):
+        root.option_add(f"*TCombobox*Listbox.{k}", v)
     st.configure("TSeparator", background=C_BORDER)
     st.configure("Status.TLabel", background=C_PANEL, foreground=C_MUTED, padding=(8, 3))
 
 
 def main() -> None:
-    if hc is not None:
-        hc.enable_dpi_awareness()  # tọa độ chụp/nhấn giữ đúng trên màn hình scale 125%/150%
+    # Tọa độ chụp/nhấn giữ/xếp cửa sổ đúng trên màn hình scale 125%/150%.
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:  # noqa: BLE001
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:  # noqa: BLE001
+            pass
     root = tk.Tk()
     apply_dark_theme(root)
     App(root)
