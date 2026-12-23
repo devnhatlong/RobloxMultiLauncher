@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import re
 import threading
 import time
 import tkinter as tk
@@ -85,6 +86,18 @@ def _box(words: list[Word]) -> tuple[float, float, float, float]:
             max(w[3] for w in words), max(w[4] for w in words))
 
 
+def _similar(s: str, t: str) -> float:
+    """Độ giống của 2 chữ đã _norm, 0 = coi là chữ khác. OCR hay sai 1-2 ký tự nên cho gần
+    đúng, nhưng khác số ("Buy 100"/"Buy 500") hay thêm bớt từ 2 ký tự ở đầu/cuối
+    ("Equip"/"Unequip") là nút khác."""
+    if re.sub(r"\D", "", s) != re.sub(r"\D", "", t):
+        return 0.0
+    if (s in t or t in s) and abs(len(s) - len(t)) >= 2:
+        return 0.0
+    ratio = SequenceMatcher(None, s, t).ratio()
+    return ratio if ratio >= 0.8 else 0.0
+
+
 def find_target(groups: list[list[Word]], target: str, size: tuple[int, int],
                 hint: list[float] | None = None) -> tuple[int, int] | None:
     """Tâm của chữ `target`, hoặc None. Ưu tiên: đúng nguyên cụm > nằm trong cụm > gần đúng.
@@ -101,8 +114,8 @@ def find_target(groups: list[list[Word]], target: str, size: tuple[int, int],
                 if s == t:
                     (whole if j - i == len(g) else part).append((0.0, _box(g[i:j])))
                 elif len(t) >= 5 and s:
-                    ratio = SequenceMatcher(None, s, t).ratio()
-                    if ratio >= 0.8:
+                    ratio = _similar(s, t)
+                    if ratio:
                         fuzzy.append((1 - ratio, _box(g[i:j])))
     if fuzzy and not (whole or part):
         best = min(f[0] for f in fuzzy)
@@ -140,15 +153,15 @@ def text_at(groups: list[list[Word]], x: float, y: float,
 
 
 # ---------------------------------------------------------------- bấm chuột thật
-def click_at(hwnd: int, x: int, y: int) -> bool:
+def click_at(hwnd: int, x: int, y: int, stop: threading.Event) -> bool:
     """Đưa cửa sổ lên trước rồi bấm tại (x, y). False = không bấm vì cửa sổ không lên
-    trước được hoặc bị cửa sổ khác che ngay chỗ đó (tránh bấm nhầm app khác)."""
+    trước được, bị cửa sổ khác che ngay chỗ đó (tránh bấm nhầm app khác), hoặc vừa F10."""
     with hc.MOUSE_LOCK:
-        if not hc.bring_to_front(hwnd):
+        if stop.is_set() or not hc.bring_to_front(hwnd):
             return False
         sx, sy = hc._move_and_focus_hold(hwnd, (x, y))
         top = _u32.GetAncestor(_u32.WindowFromPoint(wintypes.POINT(sx, sy)), 2)
-        if top != hwnd or _u32.GetForegroundWindow() != hwnd:
+        if stop.is_set() or top != hwnd or _u32.GetForegroundWindow() != hwnd:
             return False
         hc._send_mouse(hc.MOUSEEVENTF_LEFTDOWN)
         try:
@@ -456,7 +469,7 @@ class MouseTab:
         self.stop_event.set()
 
     def _run(self, stop: threading.Event) -> None:
-        due: dict[int, float] = {}
+        last: dict[int, tuple[str, float]] = {}  # hwnd -> (chữ, lúc thử gần nhất)
         count: dict[int, int] = {}
         try:
             while not stop.is_set():
@@ -465,9 +478,12 @@ class MouseTab:
                     if stop.is_set():
                         break
                     cfg = self.slots.get(slot)
-                    if not cfg or not cfg["text"] or time.monotonic() < due.get(hwnd, 0):
+                    if not cfg or not cfg["text"]:
                         continue
-                    due[hwnd] = time.monotonic() + cfg["every"]
+                    text, at = last.get(hwnd, ("", 0.0))
+                    if text == cfg["text"] and time.monotonic() < at + cfg["every"]:
+                        continue
+                    last[hwnd] = (cfg["text"], time.monotonic())
                     try:
                         if not _u32.IsWindow(hwnd):
                             continue
@@ -485,11 +501,11 @@ class MouseTab:
                             pt = wintypes.POINT()
                             _u32.GetCursorPos(ctypes.byref(pt))
                             back = (pt.x, pt.y, _u32.GetForegroundWindow())
-                        if click_at(hwnd, *pos):
+                        if click_at(hwnd, *pos, stop):
                             count[hwnd] = count.get(hwnd, 0) + 1
                             self.status[hwnd] = (
                                 f"Bấm {count[hwnd]} lần {time.strftime('%H:%M:%S')}", "ok")
-                        else:
+                        elif not stop.is_set():
                             self.status[hwnd] = ("Bị che / không lên trước được", "err")
                     except Exception as ex:  # noqa: BLE001
                         self.status[hwnd] = (f"Lỗi: {ex}", "err")

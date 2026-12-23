@@ -6,7 +6,8 @@
 
 Raw Input cho biết chuột nào di chuyển; hook chặn chuột thật kéo con trỏ chính; bấm trái
 thì chạm ảo tại con trỏ của chuột đó. Windows chỉ có 1 luồng input nên 2 chuột bấm cùng lúc
-sẽ được xử lý lần lượt. Chưa hỗ trợ kéo giữ, chuột phải, con lăn.
+sẽ được xử lý lần lượt. Trong lúc chạy, touchpad / bảng vẽ / chuột của máy ảo có thể không
+dùng được (chỉ hỗ trợ chuột thường). Chưa hỗ trợ kéo giữ, chuột phải, con lăn.
 """
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ import tkinter as tk
 from ctypes import wintypes as w
 
 RUN_SECONDS = 120
+TAP_EXPIRE = 0.6  # bấm nhanh hơn tốc độ xử lý thì bỏ lần bấm đã cũ, không bấm trễ sai chỗ
 TAP_GAP = 0.12  # nghỉ giữa 2 lần chạm, sát quá thì lần sau bị lạc sang cửa sổ trước
 COLORS = ("#ff4d4d", "#3da5ff", "#4ddb7a", "#ffc83d")
 
@@ -122,8 +124,11 @@ class TwoMice:
         self.block = block
         self.lock = threading.Lock()
         self.pos: dict[int, list[float]] = {}  # hDevice -> vị trí con trỏ riêng
-        self.taps: "queue.Queue[tuple[int, int, int] | None]" = queue.Queue()
+        self.taps: "queue.Queue[tuple[int, int, int, float] | None]" = queue.Queue()
         self.done: list[tuple[int, int, int, bool]] = []
+        self.expired = 0
+        self.end = float("inf")  # quá giờ này hook tự thôi chặn chuột, kể cả khi giao diện hỏng
+        self.touch_ok = False
         self.ready = threading.Event()
         self.hook_ok = self.raw_ok = False
         self.tid = 0
@@ -140,7 +145,7 @@ class TwoMice:
             p[0] = min(max(p[0] + dx, self.vx), self.vx + self.vw - 1)
             p[1] = min(max(p[1] + dy, self.vy), self.vy + self.vh - 1)
             if buttons & 0x1:  # nhấn chuột trái
-                self.taps.put((dev, int(p[0]), int(p[1])))
+                self.taps.put((dev, int(p[0]), int(p[1]), time.monotonic()))
 
     def _wndproc(self, hwnd, msg, wp, lp):
         if msg == 0x00FF:  # WM_INPUT
@@ -153,7 +158,7 @@ class TwoMice:
         return u32.DefWindowProcW(hwnd, msg, wp, lp)
 
     def _hook(self, code, wp, lp):
-        if code >= 0:
+        if code >= 0 and time.monotonic() < self.end:
             info = ctypes.cast(lp, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
             injected = info.flags & 1 or (info.extra & 0xFFFFFF00) == 0xFF515700  # từ chạm ảo
             if not injected:
@@ -183,20 +188,28 @@ class TwoMice:
                 u32.UnhookWindowsHookEx(hook)
 
     def tap_thread(self) -> None:
-        u32.InitializeTouchInjection(1, 3)  # 3 = không vẽ vòng tròn chạm
+        self.touch_ok = bool(u32.InitializeTouchInjection(1, 3))  # 3 = không vẽ vòng tròn chạm
+        if not self.touch_ok:
+            print("LỖI: Windows không cho giả lập cảm ứng, bấm sẽ không ăn.")
         while (t := self.taps.get()) is not None:
-            self.done.append((*t, tap(t[1], t[2])))
+            if time.monotonic() - t[3] > TAP_EXPIRE:
+                self.expired += 1
+                continue
+            self.done.append((*t[:3], tap(t[1], t[2])))
             time.sleep(TAP_GAP)
 
     # ---- giao diện --------------------------------------------------------
     def run(self, seconds: float = RUN_SECONDS, on_ready=None) -> None:
+        end = self.end = time.monotonic() + seconds
         threading.Thread(target=self.input_thread, daemon=True).start()
         threading.Thread(target=self.tap_thread, daemon=True).start()
-        self.ready.wait(5)
+        if not self.ready.wait(5) or not self.raw_ok or (self.block and not self.hook_ok):
+            print("LỖI: không đọc được chuột riêng hoặc không chặn được chuột chính, dừng lại.")
+            self._shutdown()
+            return
         root = tk.Tk()
         root.withdraw()
         shown: dict[int, tk.Toplevel] = {}
-        end = time.monotonic() + seconds
 
         def make(color: str, n: int) -> tk.Toplevel:
             t = tk.Toplevel(root)
@@ -213,6 +226,13 @@ class TwoMice:
             return t
 
         def tick() -> None:
+            try:
+                step()
+            except BaseException:
+                root.quit()  # lỗi hay Ctrl+C đều phải thoát để trả chuột
+                raise
+
+        def step() -> None:
             if u32.GetAsyncKeyState(0x1B) & 0x8000 or time.monotonic() > end:
                 root.quit()
                 return
@@ -231,9 +251,14 @@ class TwoMice:
         try:
             root.mainloop()
         finally:
-            u32.PostThreadMessageW(self.tid, 0x0012, 0, 0)  # WM_QUIT -> gỡ hook
-            self.taps.put(None)
+            self._shutdown()
             root.destroy()
+
+    def _shutdown(self) -> None:
+        self.end = 0.0
+        if self.tid:
+            u32.PostThreadMessageW(self.tid, 0x0012, 0, 0)  # WM_QUIT -> gỡ hook
+        self.taps.put(None)
 
 
 def main() -> None:
@@ -249,7 +274,8 @@ def main() -> None:
     print("\nDi từng chuột để hiện con trỏ riêng. Bấm trái để bấm. ESC = thoát (tự thoát sau 2 phút).")
     app = TwoMice()
     app.run()
-    print(f"Đã thoát. Số con trỏ: {len(app.pos)}, số lần bấm: {len(app.done)}, "
+    print(f"Đã thoát. Số con trỏ: {len(app.pos)}, bấm được: {sum(d[3] for d in app.done)}, "
+          f"lỗi: {sum(not d[3] for d in app.done)}, bỏ vì bấm quá nhanh: {app.expired}, "
           f"chặn chuột chính: {'được' if app.hook_ok else 'KHÔNG'}")
 
 

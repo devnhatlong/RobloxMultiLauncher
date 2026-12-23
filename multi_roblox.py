@@ -266,6 +266,21 @@ def _pid_exe(pid: int) -> str:
         _k32.CloseHandle(h)
 
 
+def window_created_at(hwnd: int) -> int:
+    """Lúc process của cửa sổ được tạo (FILETIME), 0 nếu không đọc được."""
+    pid = ctypes.c_ulong()
+    _u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    h = _k32.OpenProcess(0x1000, False, pid.value)
+    if not h:
+        return 0
+    try:
+        t = [ctypes.c_uint64() for _ in range(4)]
+        ok = _k32.GetProcessTimes(ctypes.c_void_p(h), *(ctypes.byref(x) for x in t))
+        return t[0].value if ok else 0
+    finally:
+        _k32.CloseHandle(h)
+
+
 def list_roblox_windows() -> list[int]:
     """hwnd các cửa sổ Roblox chính đang hiện."""
     found: list[int] = []
@@ -277,7 +292,8 @@ def list_roblox_windows() -> list[int]:
             if _pid_exe(pid.value) == "robloxplayerbeta.exe":
                 r = _RECT()
                 _u32.GetWindowRect(hwnd, ctypes.byref(r))
-                if (r.right - r.left >= 200 and r.bottom - r.top >= 150) or _u32.IsIconic(hwnd):
+                # Ngưỡng phải nhỏ hơn ô nhỏ nhất của tile_windows (50 cửa sổ).
+                if (r.right - r.left >= 160 and r.bottom - r.top >= 100) or _u32.IsIconic(hwnd):
                     found.append(hwnd)
         return True
 
@@ -309,6 +325,8 @@ def tile_windows(hwnds: list[int]) -> None:
     else:
         cw, ch = w // cols, h // rows
     for i, hwnd in enumerate(hwnds):
+        if _u32.IsHungAppWindow(ctypes.c_void_p(hwnd)):
+            continue  # cửa sổ đang treo sẽ làm SetWindowPos treo theo
         if _u32.IsIconic(hwnd) or _u32.IsZoomed(hwnd):
             _u32.ShowWindow(hwnd, 9)  # SW_RESTORE
         r, c = divmod(i, cols)
@@ -696,7 +714,9 @@ class App:
         """Các cửa sổ Roblox đang mở, cái mở trước đứng trước."""
         current = list_roblox_windows()
         order = [h for h in self.win_order if h in current]
-        self.win_order = order + [h for h in current if h not in order]
+        # Windows liệt kê theo cửa sổ dùng gần nhất, nên phải tự xếp theo lúc mở.
+        self.win_order = order + sorted((h for h in current if h not in order),
+                                        key=lambda h: (window_created_at(h), h))
         return self.win_order
 
     def _tile(self) -> int:
@@ -709,16 +729,24 @@ class App:
         n = self._tile()
         self.status_var.set(f"Đã xếp {n} cửa sổ Roblox." if n else "Không có cửa sổ Roblox nào.")
 
-    def _wait_new_window(self, before: set[int], tile: bool, timeout: float = 30) -> None:
-        """Chờ cửa sổ Roblox mới hiện ra (tối đa `timeout` giây); tile=True -> xếp lại tất cả."""
+    def _wait_new_window(self, before: set[int], tile: bool, proc: subprocess.Popen,
+                         timeout: float = 30) -> bool:
+        """Chờ cửa sổ Roblox mới hiện ra (tối đa `timeout` giây); tile=True -> xếp lại tất cả.
+        False = không có cửa sổ mới (hoặc bị dừng)."""
+        exited = None
         deadline = time.time() + timeout
         while time.time() < deadline and not self.run_stop.is_set():
             if set(list_roblox_windows()) - before:
                 time.sleep(1)  # cho cửa sổ ổn định kích thước ban đầu
                 if tile:
                     self._tile()
-                return
+                return True
+            if proc.poll() is not None:  # có thể đã chuyển cho process khác -> chờ thêm 5s
+                exited = exited or time.time()
+                if time.time() - exited > 5:
+                    return False
             time.sleep(0.3)
+        return False
 
     # ---- actions ----------------------------------------------------------
     def _play(self, auto: bool, blank: bool = False) -> None:
@@ -827,10 +855,15 @@ class App:
                         self._set_status(tag + "Đang mở Roblox...")
                         before = set(hc.roblox_windows()) if auto else set()
                         before_tile = set(list_roblox_windows()) if tile or blank else set()
+                        if self.run_stop.is_set():
+                            break
                         proc = open_window(exe, multi, uri)
                         if tile or blank:
                             self._set_status(tag + "Chờ cửa sổ hiện ra...")
-                            self._wait_new_window(before_tile, tile)
+                            if not self._wait_new_window(before_tile, tile, proc):
+                                if self.run_stop.is_set():
+                                    break
+                                raise RuntimeError("không thấy cửa sổ Roblox mới hiện ra")
                         if auto and name:
                             # Tuần tự: vào game -> qua check (hoặc vào game không có check)
                             # -> tắt -> acc tiếp theo.
@@ -872,7 +905,8 @@ class App:
                     if tile and ok:
                         time.sleep(2)  # Roblox đôi khi tự đổi cỡ lúc load xong -> xếp lại lần cuối
                         self._tile()
-                    self._set_status(f"Đã mở {ok}/{n} cửa sổ Roblox."
+                    self._set_status(("Đã dừng. " if self.run_stop.is_set() else "")
+                                     + f"Đã mở {ok}/{n} cửa sổ Roblox."
                                      + (" Giữ app này mở để multi hoạt động." if multi else ""))
                 if errors:
                     msg = "\n".join(errors[:15])
@@ -1129,10 +1163,11 @@ class App:
         add_btn.pack(side="right", padx=6)
 
     def _kill_all(self) -> None:
-        if roblox_count() == 0:
+        if roblox_count() == 0 and not self.busy:
             self.status_var.set("Không có Roblox nào đang chạy.")
             return
         if messagebox.askyesno(APP_TITLE, "Đóng tất cả cửa sổ Roblox?"):
+            self.run_stop.set()  # đang mở dở nhiều cửa sổ thì dừng luôn, không mở tiếp
             self.mouse.stop()
             kill_all_roblox()
             self.status_var.set("Đã đóng hết Roblox.")
