@@ -43,6 +43,7 @@ Hoặc nhấp đúp vào `run.bat` để chạy mà không hiện cửa sổ con
     Cũng có thể nhập tay, hoặc bấm **Quét chữ** rồi chọn trong danh sách.
   - Lần đầu chưa có chữ cần bấm thì Play chỉ mở cửa sổ. Lưu chữ xong bấm Play lại, các lần sau chỉ cần Play.
   - **F10**: giống nút Play / Dừng. Mỗi cửa sổ tự chờ chữ hiện ra và chạy theo nhịp riêng, chỉ lúc bấm mới lần lượt.
+  - Cửa sổ có chữ cần bấm mà bị thu nhỏ thì tới lượt bấm app tự hiện lại. Muốn ẩn hẳn thì bấm F10 dừng trước.
   - Cấu hình lưu theo số cửa sổ (#1, #2...). Cần cài `pip install -r requirements.txt`.
 - **Place ID**: để trống thì mở màn hình chính của app. Có số thì vào thẳng game đó. Chỉ có tác dụng khi đăng nhập bằng cookie.
 - **Multi Roblox**: khi bật, app giữ `ROBLOX_singletonMutex` để nhiều client chạy được cùng lúc.

@@ -52,6 +52,7 @@ _u32.IsWindow.argtypes = [wintypes.HWND]
 _u32.IsIconic.argtypes = [wintypes.HWND]
 _u32.IsHungAppWindow.argtypes = [wintypes.HWND]
 _u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+_u32.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
 _u32.SendMessageTimeoutW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
                                      wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t)]
 
@@ -658,11 +659,13 @@ class MouseTab:
                 continue
             retry_at = now + RETRY_SECONDS
             try:
-                if _u32.IsIconic(hwnd):
-                    self.status[hwnd] = ("Đang thu nhỏ, bỏ qua", "err")
-                    continue
                 if not responsive(hwnd):
                     self.status[hwnd] = ("Đang treo, chờ...", "err")
+                    continue
+                if _u32.IsIconic(hwnd):
+                    # Thu nhỏ thì không chụp được: hiện lại (không giành focus), vòng sau tìm chữ.
+                    _u32.ShowWindowAsync(hwnd, 4)  # SW_SHOWNOACTIVATE
+                    self.status[hwnd] = ("Đang hiện lại cửa sổ...", "run")
                     continue
                 pos = self._locate(hwnd, cfg)
                 if stop.is_set():
@@ -678,7 +681,7 @@ class MouseTab:
                     # được giữ con trỏ để chờ nó vì các cửa sổ khác đang đợi.
                     if stop.is_set():
                         return
-                    if not responsive(hwnd):
+                    if not responsive(hwnd) or _u32.IsIconic(hwnd):
                         continue
                     if time.monotonic() - asked > STALE_SECONDS:
                         pos = self._locate(hwnd, cfg)
